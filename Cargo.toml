@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/IlleNilsson/xmip-core-transport-aws-sqs"
-description = "Amazon SQS transport: Signature Version 4 over the Query API — send a Stream as a message, receive with long polling and delete each message once it is a Stream — a queue URL is a Location. A xmip-core-transport technology."
+description = "Amazon SQS transport: the Query API signed by Signature Version 4, its mechanism's module's — send a Stream as a message, receive with long polling and delete each message once it is a Stream — a queue URL is a Location. A xmip-core-transport technology."
 publish.workspace = true
 
 [lib]
@@ -31,16 +31,22 @@ http = { workspace = true, optional = true }
 # HTTP/1.1 on the wire (`net::http`) and the URL an endpoint is
 # (`net::Endpoint`): the one codec every technology riding on HTTP calls.
 net = { workspace = true, optional = true }
-# Signature Version 4 and the Query API, which this crate carried until
-# 2026-09-14; they are AWS's, and every AWS technology speaks them through
-# the AWS crate (ADR-0044, the owner's ruling of 2026-09-22). Its
-# declaration alone where this crate is (`access_key::ACCESS_KEY_ID`).
+# What Signature Version 4 asks of a request and its scope
+# (`aws::signing`), and the Query API, the signature itself the
+# mechanism's module's, reached through the presenting and admitting
+# traits (ADR-0068). This crate carried both until 2026-09-14, the AWS
+# crate the signer until 2026-12-04 (ADR-0044, the owner's ruling of
+# 2026-09-22). Its declaration alone where this crate is
+# (`access_key::ACCESS_KEY_ID`).
 aws = { workspace = true, default-features = false }
 
 [dev-dependencies]
-# A Location's secret held in memory for the tests, from the capability's
-# test support and never a production build (ADR-0044).
+# A Location's secret held in memory for the tests, presented by the
+# capability's stand-in, and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The stand-in's far end, which admits what it presents
+# (`http::fixture::admitting`).
+http = { workspace = true, features = ["test-support"] }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",

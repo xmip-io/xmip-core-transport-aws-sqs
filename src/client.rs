@@ -8,10 +8,11 @@
 
 use std::time::Duration;
 
+use transport::Presenting;
 use transport::error::Result;
 
 use aws::query::{self, parameter, text};
-use aws::sigv4::{self, Signer};
+use aws::signing::Signer;
 use codec::xml;
 use http::endpoint::{Connections, Offer};
 use net::Endpoint;
@@ -19,6 +20,10 @@ use net::http::{Request, Response};
 
 /// The Query API version every request names.
 pub const VERSION: &str = "2012-11-05";
+
+/// The service both ends sign and admit a request for, the scope's second
+/// half beside the region.
+pub const SERVICE: &str = "sqs";
 
 /// The most one `ReceiveMessage` hands back.
 pub const MAX_MESSAGES: u8 = 10;
@@ -60,7 +65,11 @@ fn message_of(message: &str) -> Result<Message> {
 
 #[derive(Clone)]
 pub struct Client {
-    signer: Signer,
+    region: String,
+    access_key: String,
+    /// The identity each request is signed by, its secret read as it is
+    /// signed; unsigned where none is handed.
+    presenting: Option<Presenting>,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared with the transport
     /// that made this client.
@@ -68,11 +77,16 @@ pub struct Client {
 }
 
 impl Client {
-    /// Speak to queues in `region`, signing as `access_key`.
+    /// Speak to queues in `region`, each request signed by the identity
+    /// `presenting` holds, for `access_key` where it is the Location's own
+    /// secret. A queue URL is the endpoint, so each request is signed for
+    /// the channel its URL names.
     #[must_use]
-    pub fn new(region: &str, access_key: &str, secret_key: &str) -> Self {
+    pub fn new(region: &str, access_key: &str, presenting: Option<Presenting>) -> Self {
         Self {
-            signer: Signer::new("sqs", region, access_key, secret_key),
+            region: region.to_string(),
+            access_key: access_key.to_string(),
+            presenting,
             timeout: None,
             connections: Connections::new(),
         }
@@ -175,10 +189,12 @@ impl Client {
         let endpoint = Endpoint::parse(queue_url)?;
         let request =
             query::request(endpoint.path(), parameters).header("Host", &endpoint.authority());
-        let signed = self.signer.sign(request, &sigv4::now());
+        let presenting = self.presenting.clone();
+        let signer = http::signed::Signer::new(presenting, &self.access_key, &endpoint, "aws-sqs");
+        let request = Signer::new(SERVICE, &self.region, signer).sign(request)?;
         let answer = self
             .connections
-            .exchange(&endpoint, self.timeout, Offer::Http11, &signed)?;
+            .exchange(&endpoint, self.timeout, Offer::Http11, &request)?;
         query::judge("SQS", answer)
     }
 }
@@ -194,21 +210,29 @@ mod tests {
     use super::*;
     use crate::session::{Event, Session};
     use std::assert_matches;
+    use std::sync::Arc;
+    use transport::secured::Kept;
     use transport::socket;
+    use xcore::SecretKind;
 
+    /// Both ends sign and admit by the capability's stand-in (ADR-0068).
     #[test]
     fn the_three_calls_reach_a_session_and_come_back_shaped_as_sqs_shapes_them() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let (kept, secret) = (Arc::new(Kept::default()), Kept::drawn());
+        kept.set("partner-x.sqs", SecretKind::Password, &secret);
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", &secret);
         let far_end = std::thread::spawn(move || {
-            let mut session = Session::new("eu-north-1", "AKID", "secret")
-                .timing_out_after(Duration::from_secs(2));
+            let mut session =
+                Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
             let events: Vec<Event> = (0..5)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
             (session, events)
         });
-        let client =
-            Client::new("eu-north-1", "AKID", "secret").timing_out_after(Duration::from_secs(2));
+        let presenting = kept.presenting_in("partner-x.sqs", aws::signing::OWN);
+        let client = Client::new("eu-north-1", "AKID", Some(presenting))
+            .timing_out_after(Duration::from_secs(2));
         let queue = format!("http://{address}/123456789012/orders");
         let id = client.send_message(&queue, b"UNA:+.? '").expect("sent");
         assert!(!id.is_empty(), "an id came back");
@@ -252,7 +276,7 @@ mod tests {
 
     #[test]
     fn what_is_not_a_message_body_or_a_queue_url_is_refused_before_a_wire_is_touched() {
-        let client = Client::new("r", "a", "s");
+        let client = Client::new("r", "a", None);
         let refused = client
             .send_message("http://127.0.0.1:1/q", b"\x00")
             .expect_err("not text");

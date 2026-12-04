@@ -21,18 +21,19 @@ use aws::query;
 
 /// The queue a loopback message goes to, under the far end's address.
 pub const QUEUE: &str = "123456789012/orders";
-/// The credential either end holds.
+/// The access key ID the near end signs as.
 const ACCESS_KEY: &str = "AKID";
-const SECRET_KEY: &str = "secret";
 
 impl SqsTransport {
-    /// Both ends on this machine: one credential either side, the loopback
-    /// timeout on both. The queue is under whatever port the far end binds,
-    /// so the URL here is a placeholder the round replaces.
+    /// Both ends on this machine: one access key ID the near end signs as,
+    /// the loopback timeout on both. The far end takes every request until
+    /// it is handed what admits one ([`SqsTransport::admitting`]). The
+    /// queue is under whatever port the far end binds, so the URL here is a
+    /// placeholder the round replaces.
     #[must_use]
     pub fn loopback() -> Self {
         Self::new(format!("http://127.0.0.1:0/{QUEUE}"), "eu-north-1")
-            .with_credentials(ACCESS_KEY, SECRET_KEY)
+            .with_access_key(ACCESS_KEY)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 }
@@ -63,10 +64,11 @@ impl Loopback for SqsTransport {
         )))
     }
 
-    /// `address` is the queue URL, which is what an SQS address is.
+    /// `address` is the queue URL, which is what an SQS address is; the
+    /// near end signs as this transport does.
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        let near =
-            Self::new(address, &self.region).with_credentials(&self.access_key, &self.secret_key);
+        let mut near = Self::new(address, &self.region).with_access_key(&self.access_key);
+        near.presenting.clone_from(&self.presenting);
         match self.timeout {
             Some(timeout) => near.timing_out_after(timeout),
             None => near,

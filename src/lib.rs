@@ -22,13 +22,18 @@
 //! ```
 //!
 //! The endpoint and HTTP itself come from the http
-//! technology; Signature Version 4 and the Query API — the form, the
-//! answer, the error, the text rule — from the AWS crate, the flat XML
-//! scan from the capability (ADR-0044). The signer and the Query API lived
-//! here until 2026-09-14, the signer importing the aws-s3 technology and
-//! aws-sns importing this one, and in the http technology until the
-//! owner's ruling of 2026-09-22: what AWS speaks is shared through the AWS
-//! crate, never sideways.
+//! technology; what Signature Version 4 asks of a request and the Query
+//! API — the form, the answer, the error, the text rule — from the AWS
+//! crate, the flat XML scan from the capability (ADR-0044). Each request is
+//! signed by the presenter of the identity the Location is handed —
+//! xmip-core-authenticate-aws-sigv4's, handed in by the build — and a far
+//! end admits through the admission it is handed (`http::signed`; ADR-0068,
+//! amendment 2026-12-04): nothing here computes a signature. The signer
+//! and the Query API lived here until 2026-09-14, the signer importing the
+//! aws-s3 technology and aws-sns importing this one, and in the http
+//! technology until the owner's ruling of 2026-09-22: what AWS speaks is
+//! shared through the AWS crate, never sideways. Until 2026-12-04 the
+//! signer was `aws::sigv4`, both sides.
 //!
 //! A payload is bytes (ADR-0038, amendment 2026-09-26), and SQS carries a
 //! message as text — one to 256 KiB of the characters XML permits, UTF-8.
@@ -56,6 +61,8 @@ pub mod loopback;
 pub mod session;
 
 #[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
@@ -68,6 +75,8 @@ use http::endpoint::Connections;
 use net::ceiling;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
+#[cfg(feature = "default")]
+use transport::admit::Admit;
 #[cfg(feature = "default")]
 use transport::error::Result;
 #[cfg(feature = "default")]
@@ -87,16 +96,17 @@ pub struct SqsTransport {
     queue_url: String,
     region: String,
     access_key: String,
-    secret_key: String,
     wait: u8,
     timeout: Option<Duration>,
     /// The connections kept to the service, shared by every client this
     /// makes.
     connections: Connections,
-    /// The secret a Location names, the secret access key its requests are
-    /// signed with, read at each request (ADR-0019, amendment 2026-10-29;
-    /// ADR-0015, amendment 2026-11-25); `secret_key` where it names none.
-    secret: Option<transport::Secured>,
+    /// The identity its requests are signed by, the secret read at each
+    /// request (ADR-0019, amendments 2026-10-29 and 2026-12-04; ADR-0015,
+    /// amendment 2026-11-25); unsigned where it is handed none.
+    presenting: Option<transport::Presenting>,
+    /// What the far end it stands admits each request through.
+    admit: Option<Arc<dyn Admit>>,
 }
 
 #[cfg(feature = "default")]
@@ -110,19 +120,28 @@ impl SqsTransport {
             queue_url: queue_url.into(),
             region: region.to_string(),
             access_key: String::new(),
-            secret_key: String::new(),
             wait: 0,
             timeout: None,
             connections: Connections::new(),
-            secret: None,
+            presenting: None,
+            admit: None,
         }
     }
 
-    /// Sign as this access key.
+    /// Sign as this access key ID, the one its own secret is the secret
+    /// access key of.
     #[must_use]
-    pub fn with_credentials(mut self, access_key: &str, secret_key: &str) -> Self {
+    pub fn with_access_key(mut self, access_key: &str) -> Self {
         self.access_key = access_key.to_string();
-        self.secret_key = secret_key.to_string();
+        self
+    }
+
+    /// The far end it stands ([`SqsTransport::session`]) admits each
+    /// request through `admit`; one handed none takes every request, as an
+    /// open queue does.
+    #[must_use]
+    pub fn admitting(mut self, admit: Arc<dyn Admit>) -> Self {
+        self.admit = Some(admit);
         self
     }
 
@@ -134,16 +153,14 @@ impl SqsTransport {
         self
     }
 
-    /// The client this transport speaks through, signing with the secret
-    /// the Location names as it is set now.
+    /// The client this transport speaks through, each request signed by the
+    /// identity it is handed, its secret read as the request is signed.
     ///
     /// # Errors
-    /// Where the Location's secret is not set, cannot be read or is no
-    /// password (`transport::secured::presented`).
+    /// None here: a request's signing fails as it is made, in words
+    /// (`http::signed::Signer::sign`).
     pub fn client(&self) -> Result<Client> {
-        let secret_key =
-            transport::secured::presented(self.secret.as_ref(), &self.secret_key, "aws-sqs")?;
-        let client = Client::new(&self.region, &self.access_key, &secret_key);
+        let client = Client::new(&self.region, &self.access_key, self.presenting.clone());
         let client = client.sharing(self.connections.clone());
         Ok(match self.timeout {
             Some(timeout) => client.timing_out_after(timeout),
@@ -151,11 +168,12 @@ impl SqsTransport {
         })
     }
 
-    /// A far end that holds this transport's credentials, for a test or the
-    /// System Tests to run on loopback.
+    /// A far end in this transport's region, admitting through what it is
+    /// handed ([`SqsTransport::admitting`]), for a test or the System Tests
+    /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, &self.access_key, &self.secret_key);
+        let session = Session::new(&self.region, self.admit.clone());
         match self.timeout {
             Some(timeout) => session.timing_out_after(timeout),
             None => session,
@@ -174,8 +192,7 @@ impl SqsTransport {
             return Vec::new();
         };
         let mut broker = vec![(BROKER.to_string(), endpoint.host().to_string())];
-        let signed = self.secret.is_some() || !self.secret_key.is_empty();
-        if endpoint.secure() && !self.access_key.is_empty() && signed {
+        if endpoint.secure() && !self.access_key.is_empty() && self.presenting.is_some() {
             broker.push((
                 BROKER_VERIFIED.to_string(),
                 TLS_HANDSHAKE_VERIFIED.to_string(),
@@ -275,6 +292,13 @@ impl Configured for SqsTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
 
+    /// Signature Version 4 goes in `Authorization`.
+    const FRAMES: &'static [transport::Frame] = aws::signing::FRAMES;
+
+    /// The Location's own secret is a secret access key, signing each
+    /// request by Signature Version 4.
+    const OWN: &'static [transport::Form] = aws::signing::OWN;
+
     fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
         Some(&mut self.timeout)
     }
@@ -294,9 +318,9 @@ impl Configured for SqsTransport {
 
     /// The secret access key the Location's secret holds, signed with at
     /// each request as its `access_key_id`; refused where it names none.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        let secret = aws::access_key::signing_as(&self.access_key, secret)?;
-        self.secret = Some(secret);
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        let presenting = aws::access_key::signing_as(&self.access_key, presenting)?;
+        self.presenting = Some(presenting);
         Ok(self)
     }
 
@@ -316,14 +340,24 @@ mod tests {
     use std::thread::JoinHandle;
     use transport::Taken;
     use transport::loopback::Loopback;
+    use transport::secured::Kept;
     use transport::socket;
     use xcore::settings::Applies;
 
+    /// Both ends of one queue, the near end presenting `secret` by the
+    /// capability's stand-in and the far end admitting what it presents
+    /// (ADR-0068).
     fn node(queue_url: &str, secret: &str) -> SqsTransport {
+        let kept = Arc::new(Kept::default());
+        kept.set("partner-x.sqs", xcore::SecretKind::Password, secret);
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         SqsTransport::new(queue_url, "eu-north-1")
-            .with_credentials("AKID", secret)
+            .with_access_key("AKID")
+            .admitting(gate)
             .waiting(1)
             .timing_out_after(Duration::from_secs(2))
+            .presenting(kept.presenting_in("partner-x.sqs", aws::signing::OWN))
+            .expect("presents its secret")
     }
 
     #[test]
@@ -441,7 +475,7 @@ mod tests {
     #[test]
     fn only_an_https_queue_signed_with_the_locations_secret_says_its_broker_was_proven() {
         let queue = "https://sqs.eu-north-1.amazonaws.com/123456789012/orders";
-        let proven = SqsTransport::new(queue, "eu-north-1").with_credentials("AKIDEXAMPLE", "s");
+        let proven = node(queue, "s");
         assert!(proven.broker().contains(&(
             BROKER_VERIFIED.to_string(),
             TLS_HANDSHAKE_VERIFIED.to_string()
@@ -458,8 +492,7 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == BROKER_VERIFIED)
         );
-        let clear = SqsTransport::new("http://127.0.0.1:9324/1/orders", "eu-north-1")
-            .with_credentials("AKIDEXAMPLE", "s");
+        let clear = node("http://127.0.0.1:9324/1/orders", "s");
         assert!(
             !clear
                 .broker()
@@ -575,8 +608,6 @@ mod tests {
     /// 2026-11-25).
     #[test]
     fn a_location_signs_with_the_secret_it_names_as_its_access_key_id() {
-        use std::sync::Arc;
-        use transport::secured::Kept;
         use xcore::settings::Given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
@@ -590,7 +621,7 @@ mod tests {
         let near = SqsTransport::open(&queue, Applies::Send, &given)
             .expect("built")
             .timing_out_after(Duration::from_secs(2))
-            .secured_by(kept.secured("partner-x.sqs"))
+            .presenting(kept.presenting_in("partner-x.sqs", SqsTransport::OWN))
             .expect("presents its secret");
         let unset = near.send("", b"UNA").expect_err("not set");
         assert!(
@@ -599,14 +630,15 @@ mod tests {
         );
 
         kept.set("partner-x.sqs", xcore::SecretKind::Password, &drawn);
-        let far = Session::new("eu-north-1", "AKIDPROBE", &drawn);
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
+        let far = Session::new("eu-north-1", Some(gate));
         let far_end = serve(far.timing_out_after(Duration::from_secs(2)), listener, 1);
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Sent(taken) if taken.bytes == b"UNA");
         let proven = SqsTransport::open("https://sqs.example/1/orders", Applies::Send, &given)
             .expect("built")
-            .secured_by(kept.secured("partner-x.sqs"))
+            .presenting(kept.presenting_in("partner-x.sqs", SqsTransport::OWN))
             .expect("presents its secret");
         assert!(
             proven
@@ -617,7 +649,7 @@ mod tests {
         );
 
         let unnamed = SqsTransport::open(&queue, Applies::Send, &given[..1]).expect("built");
-        let Err(refused) = unnamed.secured_by(kept.secured("partner-x.sqs")) else {
+        let Err(refused) = unnamed.presenting(kept.presenting("partner-x.sqs")) else {
             panic!("no access key ID to sign as");
         };
         assert!(!refused.retryable);

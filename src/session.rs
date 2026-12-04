@@ -2,8 +2,11 @@
 //! the System Tests put on loopback.
 //!
 //! Not SQS. One session holds the messages of every queue it is asked
-//! about in memory, verifies every request against one credential, and
-//! answers the four calls with the shapes SQS answers them — the message
+//! about in memory, admits every request through the admission it is
+//! handed — the mechanisms' inward sides behind the gates, never a
+//! signature checked here (`aws::signing::admitted`; ADR-0068) — or takes
+//! every one where it is handed none, and answers the four calls with the
+//! shapes SQS answers them — the message
 //! id, the messages with their receipt handles, the error with its code. A
 //! `ReceiveMessage` that finds nothing answers at once and records the wait
 //! it was asked for rather than holding the connection; a received message
@@ -14,19 +17,20 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Duration;
 
 use codec::xml::escape;
 use transport::Taken;
+use transport::admit::Admit;
 use transport::error::Result;
 
-use crate::client::VERSION;
+use crate::client::{SERVICE, VERSION};
 
 /// The one sender this in-process queue knows, as SQS names a sender in
 /// its `SenderId` system attribute: the loopback's.
 pub const LOOPBACK_SENDER: &str = "AIDAXMIPLOOPBACK";
 use aws::query::{self, parameter};
-use aws::sigv4::Signer;
 use http::server;
 use net::http::{Request, Response};
 
@@ -61,18 +65,22 @@ struct Held {
 }
 
 pub struct Session {
-    signer: Signer,
+    region: String,
+    /// What admits each request, where the session is handed it.
+    admit: Option<Arc<dyn Admit>>,
     queues: BTreeMap<String, Vec<Held>>,
     next: usize,
     timeout: Option<Duration>,
 }
 
 impl Session {
-    /// Answer requests signed in `region` as `access_key` with `secret_key`.
+    /// Answer requests signed for SQS in `region` that `admit` admits;
+    /// every request, where it is handed none.
     #[must_use]
-    pub fn new(region: &str, access_key: &str, secret_key: &str) -> Self {
+    pub fn new(region: &str, admit: Option<Arc<dyn Admit>>) -> Self {
         Self {
-            signer: Signer::new("sqs", region, access_key, secret_key),
+            region: region.to_string(),
+            admit,
             queues: BTreeMap::new(),
             next: 1,
             timeout: None,
@@ -114,7 +122,11 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        if let Err(failure) = self.signer.verify(request) {
+        let admitted = self
+            .admit
+            .as_ref()
+            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
+        if let Some(Err(failure)) = admitted {
             return refused(403, "SignatureDoesNotMatch", &failure.message);
         }
         let parameters = query::parameters(request);
@@ -285,21 +297,40 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
-    const AT: &str = "20260910T000000Z";
     const QUEUE: &str = "http://sqs.local/123456789012/orders";
+
+    /// `request` signed as the stand-in mechanism signs by `secret`
+    /// (`transport::stand_in`; ADR-0068).
+    fn signed_by(request: Request, secret: &str) -> Request {
+        let said = format!("{} {secret}", aws::signing::SCHEME);
+        request
+            .header("Host", "sqs.local")
+            .header("Authorization", &said)
+    }
 
     fn signed(parameters: &[(&str, &str)]) -> Request {
         let mut all = vec![("Version", VERSION), ("QueueUrl", QUEUE)];
         all.extend_from_slice(parameters);
-        Signer::new("sqs", "r", "AKID", "secret").sign(
-            query::request("/123456789012/orders", &all).header("Host", "sqs.local"),
-            AT,
-        )
+        signed_by(query::request("/123456789012/orders", &all), "secret")
+    }
+
+    #[test]
+    fn a_session_handed_no_admission_takes_every_request() {
+        let mut open = Session::new("r", None);
+        let all = [
+            ("Version", VERSION),
+            ("QueueUrl", QUEUE),
+            ("Action", "SendMessage"),
+            ("MessageBody", "a"),
+        ];
+        let (_, response) = open.answer(&query::request("/123456789012/orders", &all));
+        assert_eq!(response.status, 200);
     }
 
     #[test]
     fn a_session_answers_in_sqss_shapes_and_refuses_a_bad_signature() {
-        let mut session = Session::new("r", "AKID", "secret");
+        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", "secret");
+        let mut session = Session::new("r", Some(gate));
         let sent = signed(&[("Action", "SendMessage"), ("MessageBody", "a<b")]);
         let (event, response) = session.answer(&sent);
         assert_eq!(response.status, 200);
@@ -351,8 +382,7 @@ mod tests {
         assert_eq!(event, Event::Refused("InvalidMessageContents".to_string()));
         let (_, response) = session.answer(&signed(&[("Action", "PurgeQueue")]));
         assert_eq!(response.status, 400);
-        let other = Signer::new("sqs", "r", "AKID", "wrong")
-            .sign(query::request("/q", &[]).header("Host", "sqs.local"), AT);
+        let other = signed_by(query::request("/q", &[]), "wrong");
         let (event, response) = session.answer(&other);
         assert_eq!(event, Event::Refused("SignatureDoesNotMatch".to_string()));
         assert_eq!(response.status, 403);
