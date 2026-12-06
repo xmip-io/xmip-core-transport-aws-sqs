@@ -1,28 +1,44 @@
 # xmip-core-transport-aws-sqs
 
-Amazon SQS transport: Signature Version 4 over the Query API — send a Stream as a message, receive with long polling and delete each message once the runtime accepts it — a queue URL is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+Amazon SQS (Simple Queue Service) transport, over the Query API signed by Signature Version 4: one message is one Stream, its id kept beside it. A Receive Location receives with long polling and hands each body on, leaving it in flight until the runtime's verdict; a Send Location sends a Stream as one message. A queue URL is a Location. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-Nothing here computes a signature (ADR-0068, amendment 2026-12-04; the owner, 2026-12-04: *Each authentication should be in its module aka repo*):
+What AWS (Amazon Web Services) speaks over HTTP, the Query API and what Signature Version 4 asks of a request among it, comes from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws) (ADR-0044, amendment 2026-09-24); the endpoint and HTTP itself from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
 
-- **A Location** signs each request by the presenter of the identity it is handed — [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4)'s, handed in by the build — through `http::signed`, under the `sqs` scope (`client::SERVICE`), for the queue URL the request goes to. It presents in `Authorization` (`Configured::FRAMES`), its own secret as a secret access key (`Configured::OWN`). A Location handed no identity sends unsigned, as an anonymous client does.
-- **The far end** (`Session`, `SqsTransport::admitting`) hands each request to the admission it is handed — the mechanism's inward side behind the gates, built where it is linked — and answers a refusal `403 SignatureDoesNotMatch` in the mechanism's words. One handed none takes every request, as an open queue does.
-- **This crate's tests** sign and admit by the transport capability's stand-in (`http::fixture::admitting`); Signature Version 4 is tested in its module.
+## Sending and receiving
 
-Until 2026-12-04 the signer was `aws::sigv4`, both sides. What AWS speaks over HTTP beside it, the Query API among it, comes from [xmip-core-transport-aws](https://github.com/xmip-io/xmip-core-transport-aws), where every AWS technology shares it (ADR-0044, amendment 2026-09-24); HTTP itself comes from [xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http).
+A Location's address is its queue URL, `https://sqs.<region>.amazonaws.com/<account>/<queue>`; a send target is another queue URL, or empty for the Location's own. Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1). A send carries no deduplication key, so a send is at least once.
 
-A Location signs as the access key ID its `access_key_id` setting names, with the secret access key its `secret` holds: a `password` secret kept in the Administration Database and never in configuration, read at each request, so one set or replaced reaches the next request without a restart (ADR-0019, amendment 2026-10-29; ADR-0015, amendment 2026-11-25). A Location naming a secret and no `access_key_id` is refused as the node starts: Signature Version 4 names the access key ID with every signature (`aws::access_key`).
+A Stream is bytes and SQS carries a message body as text, one to 256 KiB of the characters XML permits, UTF-8 (ADR-0038, amendment 2026-09-26): the transport takes and hands up bytes, and turns them into text only on the wire. A payload that is not that text, or is over the ceiling (`ceiling`), is refused at send with the reason, never replaced (`aws::query::refusal`).
 
-A Stream is bytes and SQS carries a message body as text (ADR-0038, amendment 2026-09-26): the transport takes and hands up bytes, and turns them into UTF-8 text only on the wire. A payload that is not UTF-8 of the characters XML permits is refused at send with the reason, never replaced.
+A receive takes up to ten messages, waiting up to `wait_seconds` on an empty queue, or answering at once where none is set. Each arrival carries the `SenderId` SQS wrote, under `context::property::SQS_SENDER_ID`, and the queue's host as its broker; over `https://`, signed with the Location's secret, the broker is marked verified by the TLS handshake (ADR-0019, amendment 2026-10-31). The origin URI is the queue URL, its fragment the message id. A queue is not claimed: a received message is in flight until it is deleted, which is the queue's own claim.
 
-Requests go on connections kept between them (`http::endpoint::Connections`, offering HTTP/1.1): the transport holds them and hands them to every client it makes, so a call costs one exchange and not a connect, a TLS handshake and a `Connection: close`, as it did until 2026-09-27.
+## Acknowledgement
 
-## How a received message is acknowledged
+A receive deletes nothing: every message it hands on stays in flight, whole, with its receipt handle kept beside it, until the runtime gives its verdict after the whole receive cycle (runtime-model section 5).
 
-A receive deletes nothing: every message it hands on stays in flight, whole, with its receipt handle kept beside it, until the runtime gives its verdict after the whole receive cycle (runtime-model section 5). Accepted deletes the message (`DeleteMessage`). Refused deletes it too: SQS has no call that rejects or dead-letters one message — a queue's redrive policy dead-letters a message only after it was received `maxReceiveCount` times — so a refused message is deleted and not received again; the runtime has audited the refusal, and from Message creation on the Stream is kept in Xmip (ADR-0013). Failed makes it visible again at once (`ChangeMessageVisibility` to zero seconds), so the next receive gets it rather than waiting out the queue's visibility timeout. A crash before the verdict leaves the message to that timeout: at-least-once, never a loss. The delete is the one the receive made until 2026-10-02; the release is one more request on a kept connection, made only for a failed cycle.
+- **Accepted** deletes the message (`DeleteMessage`).
+- **Refused** deletes it too. SQS has no call that rejects or dead-letters one message (a queue's redrive policy dead-letters a message only after it was received `maxReceiveCount` times), so a refused message is deleted and not received again; the runtime has audited the refusal, and from Message creation on the Stream is kept in Xmip (ADR-0013).
+- **Failed** makes it visible again at once (`ChangeMessageVisibility` to zero seconds), so the next receive gets it rather than waiting out the queue's visibility timeout.
+
+A crash before the verdict leaves the message to that timeout: at least once, never a loss. The release is one more request on a kept connection, made only for a failed cycle.
+
+## Security
+
+- **The wire.** A queue URL of `https://` is reached over Xmip's TLS (Transport Layer Security), [xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), for receives, deletes and sends, by the http technology's `tls` feature. An `http://` queue, a stand-in's, is in the clear.
+- **What it presents.** Receives, deletes, releases and sends are each signed by Signature Version 4 in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `sqs` scope (`client::SERVICE`) and the Location's `region`, for the queue URL the request goes to; [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4) makes the signature. Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say.
+- **The far end** (`Session`, `SqsTransport::admitting`) answers a request its admission refuses `403 SignatureDoesNotMatch`, and with no admission handed it takes every request, as an open queue does.
+- **Not spoken yet.** Nothing the service's protocol defines (open problem 278).
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `region`, `access_key_id`, `wait_seconds` and `timeout`, and `SCHEMES`, `aws-sqs`; `access_key_id` is the AWS crate's, which this crate's declaration takes by that crate's own `declaration` feature. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the http technology, and with it TLS — are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an SQS Location's settings, its `access_key_id` among them, though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme, `aws-sqs`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The AWS crate's `declaration` feature supplies `access_key_id`.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `region` | both | required | the AWS region requests are signed for |
+| `access_key_id` | both | optional | the access key ID requests are signed as |
+| `wait_seconds` | receive | optional | seconds an empty queue is long-polled, 0 to 20 |
+| `timeout` | both | optional | how long an endpoint that stops answering is waited on |
 
 ## Verification
 

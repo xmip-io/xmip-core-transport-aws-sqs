@@ -112,7 +112,7 @@ pub struct SqsTransport {
 #[cfg(feature = "default")]
 impl SqsTransport {
     /// Speak to the queue at `queue_url` — `https://sqs.<region>.amazonaws.com/
-    /// <account>/<queue>` in the cloud, `http://host:port/<account>/<queue>`
+    /// <account>/<queue>` at AWS, `http://host:port/<account>/<queue>`
     /// for a stand-in — in `region`.
     #[must_use]
     pub fn new(queue_url: impl Into<String>, region: &str) -> Self {

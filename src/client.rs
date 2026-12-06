@@ -2,7 +2,7 @@
 //! request over one connection to the queue's own URL.
 //!
 //! A queue URL is the whole address — `https://sqs.eu-north-1.amazonaws.com/
-//! 123456789012/orders` in the cloud, `http://127.0.0.1:9324/queue/orders`
+//! 123456789012/orders` at AWS, `http://127.0.0.1:9324/queue/orders`
 //! for a stand-in — so a request is a `POST` to its path at its authority,
 //! and the `QueueUrl` parameter says it again as the API asks.
 
