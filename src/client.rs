@@ -6,6 +6,7 @@
 //! for a stand-in — so a request is a `POST` to its path at its authority,
 //! and the `QueueUrl` parameter says it again as the API asks.
 
+use std::fmt;
 use std::time::Duration;
 
 use transport::Presenting;
@@ -63,6 +64,8 @@ fn message_of(message: &str) -> Result<Message> {
     })
 }
 
+/// The queues of one region as a Location speaks to them, each request
+/// signed for the queue URL it goes to.
 #[derive(Clone)]
 pub struct Client {
     region: String,
@@ -74,6 +77,17 @@ pub struct Client {
     /// The connections kept to the service, shared with the transport
     /// that made this client.
     connections: Connections,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("region", &self.region)
+            .field("access_key", &self.access_key)
+            .field("presenting", &self.presenting)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {

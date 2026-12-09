@@ -15,7 +15,7 @@
 //! `MD5OfBody`: a Location does not read it, and the estate carries no MD5.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,13 +26,13 @@ use transport::admit::Admit;
 use transport::error::Result;
 
 use crate::client::{SERVICE, VERSION};
+use aws::query::{self, parameter};
+use http::server;
+use net::http::{Request, Response};
 
 /// The one sender this in-process queue knows, as SQS names a sender in
 /// its `SenderId` system attribute: the loopback's.
 pub const LOOPBACK_SENDER: &str = "AIDAXMIPLOOPBACK";
-use aws::query::{self, parameter};
-use http::server;
-use net::http::{Request, Response};
 
 /// What the client did, as [`Session::serve_one`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +64,7 @@ struct Held {
     in_flight: bool,
 }
 
+/// The far end: one region's queues, their messages held in memory.
 pub struct Session {
     region: String,
     /// What admits each request, where the session is handed it.
@@ -71,6 +72,18 @@ pub struct Session {
     queues: BTreeMap<String, Vec<Held>>,
     next: usize,
     timeout: Option<Duration>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("region", &self.region)
+            .field("admitting", &self.admit.is_some())
+            .field("queues", &self.queues.len())
+            .field("next", &self.next)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Session {
@@ -122,11 +135,8 @@ impl Session {
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let admitted = self
-            .admit
-            .as_ref()
-            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
-        if let Some(Err(failure)) = admitted {
+        let admit = self.admit.as_deref();
+        if let Some(failure) = aws::signing::not_admitted(admit, SERVICE, &self.region, request) {
             return refused(403, "SignatureDoesNotMatch", &failure.message);
         }
         let parameters = query::parameters(request);
@@ -213,7 +223,7 @@ impl Session {
                 held.id,
                 escape(&held.body)
             )
-            .expect("writing to a String cannot fail");
+            .expect("writing to a String should never fail");
         }
         let xml = format!(
             "<ReceiveMessageResponse><ReceiveMessageResult>{messages}\
@@ -241,7 +251,7 @@ impl Session {
     }
 
     /// `ChangeMessageVisibility`: only to zero, which is what a Location
-    /// asks for when a receive cycle refused the message.
+    /// asks for when a receive cycle failed the message.
     fn release(&mut self, queue: &str, parameters: &[(String, String)]) -> (Event, Response) {
         if parameter(parameters, "VisibilityTimeout") != Some("0") {
             return refused(400, "InvalidParameterValue", "a visibility other than zero");

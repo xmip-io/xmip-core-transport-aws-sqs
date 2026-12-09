@@ -91,6 +91,7 @@ pub const fn ceiling() -> usize {
     256 * 1024
 }
 
+/// A queue, as a Location sends to it and receives from it.
 #[cfg(feature = "default")]
 pub struct SqsTransport {
     queue_url: String,
@@ -107,6 +108,21 @@ pub struct SqsTransport {
     presenting: Option<transport::Presenting>,
     /// What the far end it stands admits each request through.
     admit: Option<Arc<dyn Admit>>,
+}
+
+#[cfg(feature = "default")]
+impl std::fmt::Debug for SqsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqsTransport")
+            .field("queue_url", &self.queue_url)
+            .field("region", &self.region)
+            .field("access_key", &self.access_key)
+            .field("wait", &self.wait)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -520,16 +536,11 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edges_whole_and_refuses_what_is_not_text() {
         let loopback = SqsTransport::loopback();
-        let edges: [(&str, Vec<u8>); 8] = [
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("brim", vec![b'x'; ceiling()]),
-            ("over", vec![b'x'; ceiling() + 1]),
-        ];
+        // The capability's edge payloads (`transport::payload`), one at the
+        // brim and one over it.
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("brim", vec![b'x'; ceiling()]));
+        edges.push(("over", vec![b'x'; ceiling() + 1]));
         for (name, payload) in edges {
             let refused = loopback.refuses(&payload).is_some() || payload.len() > ceiling();
             match loopback.round(&payload) {
