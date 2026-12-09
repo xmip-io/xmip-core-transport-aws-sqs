@@ -1,7 +1,7 @@
 //! Both ends of one SQS exchange on this machine (ADR-0051): a [`Session`]
 //! at an ephemeral local port takes the one message a transport sends to a
 //! queue on it, and the message id it answers is the origin. The ceiling
-//! and the refusal are the ones every send is held to: 256 KiB, and text
+//! and the refusal are the ones every send is held to: 1 MiB, and text
 //! XML permits.
 
 use std::net::TcpListener;

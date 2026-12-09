@@ -45,7 +45,8 @@
 //! signer was `aws::sigv4`, both sides.
 //!
 //! A payload is bytes (ADR-0038, amendment 2026-09-26), and SQS carries a
-//! message as text — one to 256 KiB of the characters XML permits, UTF-8.
+//! message as text — one byte to 1 MiB of the characters XML permits,
+//! UTF-8.
 //! Only the wire is text: the transport takes bytes and hands bytes up, and
 //! turns them into text where the request is formed. What is not that text
 //! is refused there with the reason, never replaced and called delivered.
@@ -93,11 +94,17 @@ use transport::{Acknowledgement, Arrived, Configured, Directions, Transport, Ver
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
-/// The largest message SQS carries: 256 KiB.
+/// The largest message SQS carries: 1 MiB.
+///
+/// 1,048,576 bytes, standard and FIFO queues alike, since August 2025: AWS,
+/// *Amazon SQS increases maximum message payload size to 1 MiB*,
+/// <https://aws.amazon.com/about-aws/whats-new/2025/08/amazon-sqs-max-payload-size-1mib/>,
+/// and the `SendMessage` reference says the same. It was 256 KiB before,
+/// and here until 2026-12-09; SNS still carries 256 KiB.
 #[cfg(feature = "default")]
 #[must_use]
 pub const fn ceiling() -> usize {
-    256 * 1024
+    1024 * 1024
 }
 
 /// A queue, as a Location sends to it and receives from it.
@@ -350,9 +357,8 @@ impl Configured for SqsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::fixture;
     use std::assert_matches;
-    use std::net::TcpListener;
-    use std::thread::JoinHandle;
     use transport::Taken;
     use transport::loopback::Loopback;
     use transport::secured::Kept;
@@ -365,7 +371,7 @@ mod tests {
     fn node(queue_url: &str, secret: &str) -> SqsTransport {
         let kept = Arc::new(Kept::default());
         kept.set("partner-x.sqs", xcore::SecretKind::Password, secret);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         SqsTransport::new(queue_url, "eu-north-1")
             .with_access_key("AKID")
             .admitting(gate)
@@ -398,19 +404,6 @@ mod tests {
         assert!(refused.message.contains("\"wait_seconds\""), "{refused}");
     }
 
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        })
-    }
-
     #[test]
     fn an_accepted_or_refused_message_is_deleted_and_a_failed_one_is_received_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
@@ -418,7 +411,7 @@ mod tests {
         let near = node(&queue, "secret");
         // Three sends, a receive, a delete, a release and a delete, a
         // receive, a delete.
-        let far_end = serve(near.session(), listener, 9);
+        let far_end = fixture::serving(near.session(), listener, 9, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own queue");
         near.send(&queue, "r\u{e4}k\r\n".as_bytes())
             .expect("a queue URL");
@@ -470,7 +463,7 @@ mod tests {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let queue = format!("http://{address}/123456789012/orders");
         let near = node(&queue, "secret");
-        let far_end = serve(near.session(), listener, 2);
+        let far_end = fixture::serving(near.session(), listener, 2, Session::serve_one);
         near.send("", b"UNA").expect("sent");
         let arrived = near.receive().expect("received");
         let observed = arrived[0].observed();
@@ -555,10 +548,26 @@ mod tests {
         }
     }
 
+    /// SQS has carried 1 MiB since August 2025 (AWS, *Amazon SQS increases
+    /// maximum message payload size to 1 MiB*): a message of 1,048,576
+    /// bytes, four times the 256 KiB held here before, is sent and arrives
+    /// whole, and one byte more is refused.
+    #[test]
+    fn a_message_of_one_mib_is_carried_and_one_byte_more_is_refused() {
+        assert_eq!(ceiling(), 1_048_576);
+        let loopback = SqsTransport::loopback();
+        let at = vec![b'x'; 1_048_576];
+        assert_eq!(loopback.round(&at).expect("at the limit").bytes, at);
+        let over = vec![b'x'; 1_048_577];
+        let refused = loopback.round(&over).expect_err("one byte over");
+        assert!(refused.message.contains("1048576"), "{refused}");
+    }
+
     #[test]
     fn a_wrong_secret_is_refused_with_sqss_own_status_and_code() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x/q", "secret").session(), listener, 1);
+        let session = node("http://x/q", "secret").session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}/123456789012/orders"), "wrong")
             .send("", b"x")
             .expect_err("refused");
@@ -596,7 +605,7 @@ mod tests {
         let over = vec![b'x'; ceiling() + 1];
         let failure = near.send("", &over).expect_err("over the ceiling");
         assert!(!failure.retryable);
-        assert!(failure.message.contains("262144"), "{failure}");
+        assert!(failure.message.contains("1048576"), "{failure}");
         let failure = near.send("", b"").expect_err("empty");
         assert!(!failure.retryable);
         assert!(failure.message.contains("at least one"), "{failure}");
@@ -640,13 +649,10 @@ mod tests {
         );
 
         kept.set("partner-x.sqs", xcore::SecretKind::Password, &drawn);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
-        let far = Session::new("eu-north-1", Some(gate));
-        let far_end = serve(
-            far.timing_out_after(Some(Duration::from_secs(2))),
-            listener,
-            1,
-        );
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
+        let far =
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = fixture::serving(far, listener, 1, Session::serve_one);
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Sent(taken) if taken.bytes == b"UNA");
