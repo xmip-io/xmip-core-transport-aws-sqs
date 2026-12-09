@@ -106,10 +106,11 @@ impl Client {
         }
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// Give up on an endpoint that stops answering after `timeout`; wait
+    /// as long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -139,7 +140,7 @@ impl Client {
             ("MessageBody", body),
         ];
         let answer = self.call(queue_url, &parameters)?;
-        Ok(codec::xml::text(answer.text()?, "MessageId")?.unwrap_or_default())
+        Ok(xml::text(answer.text()?, "MessageId")?.unwrap_or_default())
     }
 
     /// Up to `most` messages, and [`MAX_MESSAGES`] at most, from the queue at
@@ -237,8 +238,8 @@ mod tests {
         kept.set("partner-x.sqs", SecretKind::Password, &secret);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", &secret);
         let far_end = std::thread::spawn(move || {
-            let mut session =
-                Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
+            let mut session = Session::new("eu-north-1", Some(gate))
+                .timing_out_after(Some(Duration::from_secs(2)));
             let events: Vec<Event> = (0..5)
                 .map(|_| session.serve_one(&listener).expect("served"))
                 .collect();
@@ -246,7 +247,7 @@ mod tests {
         });
         let presenting = kept.presenting_in("partner-x.sqs", aws::signing::OWN);
         let client = Client::new("eu-north-1", "AKID", Some(presenting))
-            .timing_out_after(Duration::from_secs(2));
+            .timing_out_after(Some(Duration::from_secs(2)));
         let queue = format!("http://{address}/123456789012/orders");
         let id = client.send_message(&queue, b"UNA:+.? '").expect("sent");
         assert!(!id.is_empty(), "an id came back");

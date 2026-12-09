@@ -69,11 +69,8 @@ impl Loopback for SqsTransport {
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
         let mut near = Self::new(address, &self.region).with_access_key(&self.access_key);
         near.presenting.clone_from(&self.presenting);
-        match self.timeout {
-            Some(timeout) => near.timing_out_after(timeout),
-            None => near,
-        }
-        .send("", payload)
+        near.timeout = self.timeout;
+        near.send("", payload)
     }
 
     /// The listener is behind the queue URL's authority.

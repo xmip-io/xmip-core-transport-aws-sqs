@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as messages on an SQS queue. One message is one
 //! Stream, its id kept beside it.
@@ -170,18 +179,14 @@ impl SqsTransport {
     }
 
     /// The client this transport speaks through, each request signed by the
-    /// identity it is handed, its secret read as the request is signed.
-    ///
-    /// # Errors
-    /// None here: a request's signing fails as it is made, in words
+    /// identity it is handed, its secret read as the request is signed: a
+    /// request's signing fails as it is made, in words
     /// (`http::signed::Signer::sign`).
-    pub fn client(&self) -> Result<Client> {
-        let client = Client::new(&self.region, &self.access_key, self.presenting.clone());
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+    #[must_use]
+    pub fn client(&self) -> Client {
+        Client::new(&self.region, &self.access_key, self.presenting.clone())
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout)
     }
 
     /// A far end in this transport's region, admitting through what it is
@@ -189,11 +194,7 @@ impl SqsTransport {
     /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, self.admit.clone());
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.region, self.admit.clone()).timing_out_after(self.timeout)
     }
 
     /// The broker this transport receives from, by its host, and the
@@ -260,7 +261,7 @@ impl Transport for SqsTransport {
     /// (`ChangeMessageVisibility` to zero) so the next receive gets it,
     /// rather than waiting out the queue's visibility timeout.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let client = self.client()?;
+        let client = self.client();
         let messages = client.receive_message(&self.queue_url, self.wait, most)?;
         let broker = self.broker();
         Ok(messages
@@ -297,7 +298,7 @@ impl Transport for SqsTransport {
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         ceiling::within(outgoing.len(), ceiling(), "one SQS message carries")?;
         let bytes: &[u8] = &outgoing.gather()?;
-        self.client()?
+        self.client()
             .send_message(self.resolve(target), bytes)
             .map(|_| ())
     }
@@ -322,9 +323,7 @@ impl Configured for SqsTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // The secret access key comes through the Location's secret.
         let mut transport = Self::new(address, settings.text("region"));
-        if let Some(access_key) = settings.optional_text(aws::access_key::ACCESS_KEY_ID.name) {
-            transport.access_key = access_key.to_string();
-        }
+        transport.access_key = aws::access_key::configured(settings);
         if let Some(seconds) = settings.optional_integer("wait_seconds") {
             // The declaration holds it to 0..=20; waiting caps it again.
             transport = transport.waiting(u8::try_from(seconds).unwrap_or(u8::MAX));
@@ -342,7 +341,7 @@ impl Configured for SqsTransport {
 
     /// The connections its clients share, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.connections = self.connections.timed_by(clock);
         self
     }
@@ -529,8 +528,8 @@ mod tests {
         );
         assert!(arrived.origin_uri.contains("/123456789012/orders#"));
         assert_eq!(loopback.ceiling(), Some(ceiling()));
-        assert!(loopback.refuses(b"text").is_none());
-        assert!(loopback.refuses(&[0xff]).is_some());
+        assert_eq!(loopback.refuses(b"text"), None);
+        assert_matches!(loopback.refuses(&[0xff]), Some(_));
     }
 
     #[test]
@@ -610,8 +609,8 @@ mod tests {
                 && failure.message.contains("UTF-8"),
             "{failure}"
         );
-        assert!(aws::query::refusal(&[0xff]).is_some());
-        assert!(aws::query::refusal(b"text").is_none());
+        assert_matches!(aws::query::refusal(&[0xff]), Some(_));
+        assert_eq!(aws::query::refusal(b"text"), None);
     }
 
     /// A Location signs as its `access_key_id` with the secret access key
@@ -643,7 +642,11 @@ mod tests {
         kept.set("partner-x.sqs", xcore::SecretKind::Password, &drawn);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
         let far = Session::new("eu-north-1", Some(gate));
-        let far_end = serve(far.timing_out_after(Duration::from_secs(2)), listener, 1);
+        let far_end = serve(
+            far.timing_out_after(Some(Duration::from_secs(2))),
+            listener,
+            1,
+        );
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Sent(taken) if taken.bytes == b"UNA");
