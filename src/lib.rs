@@ -362,13 +362,13 @@ mod tests {
 
     #[test]
     fn sqs_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(SqsTransport::SETTINGS.problems(), Vec::<String>::new());
+        use xcore::settings::{Given, given};
+        SqsTransport::SETTINGS.assert_sound();
         let queue_url = "https://sqs.eu-north-1.amazonaws.com/123456789012/orders";
         let given = [
-            ("region".to_string(), Given::Text("eu-north-1".to_string())),
+            given("region", "eu-north-1"),
             ("wait_seconds".to_string(), Given::Integer(20)),
-            ("timeout".to_string(), Given::Text("30s".to_string())),
+            given("timeout", "30s"),
         ];
         let received = SqsTransport::open(queue_url, Applies::Receive, &given).expect("built");
         assert_eq!(received.queue_url, queue_url);
@@ -608,14 +608,13 @@ mod tests {
     /// 2026-11-25).
     #[test]
     fn a_location_signs_with_the_secret_it_names_as_its_access_key_id() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let drawn = Kept::drawn();
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let queue = format!("http://{address}/123456789012/orders");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("region", "eu-north-1"),
-            text("access_key_id", "AKIDPROBE"),
+            given("region", "eu-north-1"),
+            given("access_key_id", "AKIDPROBE"),
         ];
         let kept = Arc::new(Kept::default());
         let near = SqsTransport::open(&queue, Applies::Send, &given)
