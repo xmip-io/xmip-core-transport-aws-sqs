@@ -6,7 +6,7 @@
 //! for a stand-in — so a request is a `POST` to its path at its authority,
 //! and the `QueueUrl` parameter says it again as the API asks.
 
-use std::fmt;
+use std::fmt::{self, NumBuffer};
 use std::time::Duration;
 
 use transport::Presenting;
@@ -152,14 +152,14 @@ impl Client {
     /// with messages.
     pub fn receive_message(&self, queue_url: &str, wait: u8, most: usize) -> Result<Vec<Message>> {
         let count = u8::try_from(most).map_or(MAX_MESSAGES, |most| most.clamp(1, MAX_MESSAGES));
-        let count = count.to_string();
-        let wait = wait.to_string();
+        // Both numbers written on the stack, never allocated.
+        let (mut count_text, mut wait_text) = (NumBuffer::new(), NumBuffer::new());
         let parameters = [
             ("Action", "ReceiveMessage"),
             ("Version", VERSION),
             ("QueueUrl", queue_url),
-            ("MaxNumberOfMessages", count.as_str()),
-            ("WaitTimeSeconds", wait.as_str()),
+            ("MaxNumberOfMessages", count.format_into(&mut count_text)),
+            ("WaitTimeSeconds", wait.format_into(&mut wait_text)),
             // Who sent each message: the system attribute SQS records.
             ("AttributeName.1", SENDER_ID),
         ];

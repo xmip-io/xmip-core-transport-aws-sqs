@@ -271,11 +271,15 @@ impl Transport for SqsTransport {
         let client = self.client();
         let messages = client.receive_message(&self.queue_url, self.wait, most)?;
         let broker = self.broker();
+        // One client and one queue URL, shared by every acknowledgement of
+        // the batch rather than copied for each message.
+        let client = Arc::new(client);
+        let queue_url: Arc<str> = Arc::from(self.queue_url.as_str());
         Ok(messages
             .into_iter()
             .map(|message| {
-                let client = client.clone();
-                let queue = self.queue_url.clone();
+                let client = Arc::clone(&client);
+                let queue = Arc::clone(&queue_url);
                 let handle = message.receipt_handle;
                 let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
                     Verdict::Accepted | Verdict::Refused(_) => {

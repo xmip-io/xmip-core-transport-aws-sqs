@@ -153,13 +153,13 @@ impl Session {
         let id = self
             .queues
             .push(queue, body.to_string(), |sent| format!("{sent:08x}-xmip"));
-        let xml = format!(
+        let response = answer(format_args!(
             "<SendMessageResponse><SendMessageResult><MessageId>{id}</MessageId>\
              </SendMessageResult></SendMessageResponse>"
-        );
+        ));
         (
             Event::Sent(Taken::new(origin(queue, &id), body.as_bytes())),
-            answer(&xml),
+            response,
         )
     }
 
@@ -173,17 +173,6 @@ impl Session {
         // The sender SQS records, said where the receive asks for it: this
         // in-process queue knows one sender, the loopback's.
         let asked = parameter(parameters, "AttributeName.1") == Some("SenderId");
-        let sender = if asked {
-            format!(
-                concat!(
-                    "<Attribute><Name>SenderId</Name>",
-                    "<Value>{}</Value></Attribute>"
-                ),
-                LOOPBACK_SENDER
-            )
-        } else {
-            String::new()
-        };
         let taken = self.queues.receive(queue, most);
         let count = taken.len();
         let mut messages = String::new();
@@ -195,20 +184,26 @@ impl Session {
             messages.push_str("</ReceiptHandle><Body>");
             messages.push_str(&escape(body));
             messages.push_str("</Body>");
-            messages.push_str(&sender);
+            if asked {
+                messages.extend([
+                    "<Attribute><Name>SenderId</Name><Value>",
+                    LOOPBACK_SENDER,
+                    "</Value></Attribute>",
+                ]);
+            }
             messages.push_str("</Message>");
         }
-        let xml = format!(
+        let response = answer(format_args!(
             "<ReceiveMessageResponse><ReceiveMessageResult>{messages}\
              </ReceiveMessageResult></ReceiveMessageResponse>"
-        );
+        ));
         (
             Event::Received {
                 queue: queue.to_string(),
                 count,
                 wait,
             },
-            answer(&xml),
+            response,
         )
     }
 
@@ -262,10 +257,12 @@ pub fn origin(queue: &str, id: &str) -> String {
     format!("{queue}#{id}")
 }
 
-fn answer(xml: &str) -> Response {
-    Response::new(200)
-        .header("Content-Type", "text/xml")
-        .body(format!("<?xml version=\"1.0\"?>{xml}").as_bytes())
+/// `xml` behind its declaration, written once into the answer's body.
+fn answer(xml: impl fmt::Display) -> Response {
+    Response {
+        body: format!("<?xml version=\"1.0\"?>{xml}").into_bytes(),
+        ..Response::new(200).header("Content-Type", "text/xml")
+    }
 }
 
 fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
