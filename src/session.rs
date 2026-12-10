@@ -15,7 +15,7 @@
 //! `MD5OfBody`: a Location does not read it, and the estate carries no MD5.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,15 +24,16 @@ use codec::xml::escape;
 use transport::Taken;
 use transport::admit::Admit;
 use transport::error::Result;
+use transport::in_memory::Queues;
 
 use crate::client::{SERVICE, VERSION};
+use aws::query::{self, parameter};
+use http::server;
+use net::http::{Request, Response};
 
 /// The one sender this in-process queue knows, as SQS names a sender in
 /// its `SenderId` system attribute: the loopback's.
 pub const LOOPBACK_SENDER: &str = "AIDAXMIPLOOPBACK";
-use aws::query::{self, parameter};
-use http::server;
-use net::http::{Request, Response};
 
 /// What the client did, as [`Session::serve_one`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,22 +56,26 @@ pub enum Event {
     Refused(String),
 }
 
-/// One message held, by its queue, as SQS holds it: text, which is what it
-/// answers a receive with.
-#[derive(Clone, Debug)]
-struct Held {
-    id: String,
-    body: String,
-    in_flight: bool,
-}
-
+/// The far end: one region's queues, their messages held in memory.
 pub struct Session {
     region: String,
     /// What admits each request, where the session is handed it.
     admit: Option<Arc<dyn Admit>>,
-    queues: BTreeMap<String, Vec<Held>>,
-    next: usize,
+    /// Each message as SQS holds it: text, which is what it answers a
+    /// receive with.
+    queues: Queues<String>,
     timeout: Option<Duration>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("region", &self.region)
+            .field("admitting", &self.admit.is_some())
+            .field("messages", &self.queues.all().count())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Session {
@@ -81,16 +86,16 @@ impl Session {
         Self {
             region: region.to_string(),
             admit,
-            queues: BTreeMap::new(),
-            next: 1,
+            queues: Queues::default(),
             timeout: None,
         }
     }
 
-    /// Give up on a client that stops mid-request after `timeout`.
+    /// Give up on a client that stops mid-request after `timeout`; wait as
+    /// long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -99,11 +104,8 @@ impl Session {
     #[must_use]
     pub fn messages(&self) -> BTreeMap<String, Vec<u8>> {
         self.queues
-            .iter()
-            .flat_map(|(queue, held)| {
-                held.iter()
-                    .map(move |m| (origin(queue, &m.id), m.body.clone().into_bytes()))
-            })
+            .all()
+            .map(|(queue, id, body)| (origin(queue, id), body.as_bytes().to_vec()))
             .collect()
     }
 
@@ -113,20 +115,12 @@ impl Session {
     /// # Errors
     /// Where the connection could not be accepted, broke, or sent nothing.
     pub fn serve_one(&mut self, listener: &TcpListener) -> Result<Event> {
-        // A far end holds no Clock: its one request counts on the
-        // operating system's.
-        let clock = std::sync::Arc::new(xcore::SystemClock);
-        server::serve_one(listener, self.timeout, clock, |request| {
-            self.answer(request)
-        })
+        server::serve_one_at_far_end(listener, self.timeout, |request| self.answer(request))
     }
 
     fn answer(&mut self, request: &Request) -> (Event, Response) {
-        let admitted = self
-            .admit
-            .as_ref()
-            .map(|admit| aws::signing::admitted(admit.as_ref(), SERVICE, &self.region, request));
-        if let Some(Err(failure)) = admitted {
+        let admit = self.admit.as_deref();
+        if let Some(failure) = aws::signing::not_admitted(admit, SERVICE, &self.region, request) {
             return refused(403, "SignatureDoesNotMatch", &failure.message);
         }
         let parameters = query::parameters(request);
@@ -156,23 +150,16 @@ impl Session {
         if let Some(why) = query::refusal(body.as_bytes()) {
             return refused(400, "InvalidMessageContents", &why);
         }
-        let id = format!("{:08x}-xmip", self.next);
-        self.next += 1;
-        self.queues
-            .entry(queue.to_string())
-            .or_default()
-            .push(Held {
-                id: id.clone(),
-                body: body.to_string(),
-                in_flight: false,
-            });
-        let xml = format!(
+        let id = self
+            .queues
+            .push(queue, body.to_string(), |sent| format!("{sent:08x}-xmip"));
+        let response = answer(format_args!(
             "<SendMessageResponse><SendMessageResult><MessageId>{id}</MessageId>\
              </SendMessageResult></SendMessageResponse>"
-        );
+        ));
         (
             Event::Sent(Taken::new(origin(queue, &id), body.as_bytes())),
-            answer(&xml),
+            response,
         )
     }
 
@@ -186,83 +173,74 @@ impl Session {
         // The sender SQS records, said where the receive asks for it: this
         // in-process queue knows one sender, the loopback's.
         let asked = parameter(parameters, "AttributeName.1") == Some("SenderId");
-        let sender = if asked {
-            format!(
-                concat!(
-                    "<Attribute><Name>SenderId</Name>",
-                    "<Value>{}</Value></Attribute>"
-                ),
-                LOOPBACK_SENDER
-            )
-        } else {
-            String::new()
-        };
+        let taken = self.queues.receive(queue, most);
+        let count = taken.len();
         let mut messages = String::new();
-        let mut count = 0;
-        for held in self.queues.entry(queue.to_string()).or_default() {
-            if held.in_flight || count == most {
-                continue;
+        for (id, body) in taken {
+            messages.push_str("<Message><MessageId>");
+            messages.push_str(id);
+            messages.push_str("</MessageId><ReceiptHandle>rh-");
+            messages.push_str(id);
+            messages.push_str("</ReceiptHandle><Body>");
+            messages.push_str(&escape(body));
+            messages.push_str("</Body>");
+            if asked {
+                messages.extend([
+                    "<Attribute><Name>SenderId</Name><Value>",
+                    LOOPBACK_SENDER,
+                    "</Value></Attribute>",
+                ]);
             }
-            held.in_flight = true;
-            count += 1;
-            write!(
-                messages,
-                "<Message><MessageId>{}</MessageId><ReceiptHandle>rh-{}</ReceiptHandle>\
-                 <Body>{}</Body>{sender}</Message>",
-                held.id,
-                held.id,
-                escape(&held.body)
-            )
-            .expect("writing to a String cannot fail");
+            messages.push_str("</Message>");
         }
-        let xml = format!(
+        let response = answer(format_args!(
             "<ReceiveMessageResponse><ReceiveMessageResult>{messages}\
              </ReceiveMessageResult></ReceiveMessageResponse>"
-        );
+        ));
         (
             Event::Received {
                 queue: queue.to_string(),
                 count,
                 wait,
             },
-            answer(&xml),
+            response,
         )
     }
 
     fn delete(&mut self, queue: &str, parameters: &[(String, String)]) -> (Event, Response) {
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some((id, at)) = in_flight(held, parameters) else {
+        let Some(id) = handled(parameters) else {
             return invalid_handle();
         };
-        held.remove(at);
+        if !self.queues.delete(queue, id) {
+            return invalid_handle();
+        }
         let xml = "<DeleteMessageResponse><ResponseMetadata><RequestId>xmip\
                    </RequestId></ResponseMetadata></DeleteMessageResponse>";
-        (Event::Deleted(origin(queue, &id)), answer(xml))
+        (Event::Deleted(origin(queue, id)), answer(xml))
     }
 
     /// `ChangeMessageVisibility`: only to zero, which is what a Location
-    /// asks for when a receive cycle refused the message.
+    /// asks for when a receive cycle failed the message.
     fn release(&mut self, queue: &str, parameters: &[(String, String)]) -> (Event, Response) {
         if parameter(parameters, "VisibilityTimeout") != Some("0") {
             return refused(400, "InvalidParameterValue", "a visibility other than zero");
         }
-        let held = self.queues.entry(queue.to_string()).or_default();
-        let Some((id, at)) = in_flight(held, parameters) else {
+        let Some(id) = handled(parameters) else {
             return invalid_handle();
         };
-        held[at].in_flight = false;
+        if !self.queues.release(queue, id) {
+            return invalid_handle();
+        }
         let xml = "<ChangeMessageVisibilityResponse><ResponseMetadata><RequestId>xmip\
                    </RequestId></ResponseMetadata></ChangeMessageVisibilityResponse>";
-        (Event::Released(origin(queue, &id)), answer(xml))
+        (Event::Released(origin(queue, id)), answer(xml))
     }
 }
 
-/// The id and place of the in-flight message the request's receipt handle
-/// names.
-fn in_flight(held: &[Held], parameters: &[(String, String)]) -> Option<(String, usize)> {
-    let id = parameter(parameters, "ReceiptHandle")?.strip_prefix("rh-")?;
-    let at = held.iter().position(|m| m.id == id && m.in_flight)?;
-    Some((id.to_string(), at))
+/// The id of the message the request's receipt handle names; whether it is
+/// in flight is the queue's to say.
+fn handled(parameters: &[(String, String)]) -> Option<&str> {
+    parameter(parameters, "ReceiptHandle")?.strip_prefix("rh-")
 }
 
 fn invalid_handle() -> (Event, Response) {
@@ -279,10 +257,12 @@ pub fn origin(queue: &str, id: &str) -> String {
     format!("{queue}#{id}")
 }
 
-fn answer(xml: &str) -> Response {
-    Response::new(200)
-        .header("Content-Type", "text/xml")
-        .body(format!("<?xml version=\"1.0\"?>{xml}").as_bytes())
+/// `xml` behind its declaration, written once into the answer's body.
+fn answer(xml: impl fmt::Display) -> Response {
+    Response {
+        body: format!("<?xml version=\"1.0\"?>{xml}").into_bytes(),
+        ..Response::new(200).header("Content-Type", "text/xml")
+    }
 }
 
 fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
@@ -295,23 +275,19 @@ fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws::fixture::signed_by;
     use std::assert_matches;
 
     const QUEUE: &str = "http://sqs.local/123456789012/orders";
 
-    /// `request` signed as the stand-in mechanism signs by `secret`
-    /// (`transport::stand_in`; ADR-0068).
-    fn signed_by(request: Request, secret: &str) -> Request {
-        let said = format!("{} {secret}", aws::signing::SCHEME);
-        request
-            .header("Host", "sqs.local")
-            .header("Authorization", &said)
-    }
-
     fn signed(parameters: &[(&str, &str)]) -> Request {
         let mut all = vec![("Version", VERSION), ("QueueUrl", QUEUE)];
         all.extend_from_slice(parameters);
-        signed_by(query::request("/123456789012/orders", &all), "secret")
+        signed_by(
+            query::request("/123456789012/orders", &all),
+            SERVICE,
+            "secret",
+        )
     }
 
     #[test]
@@ -382,7 +358,7 @@ mod tests {
         assert_eq!(event, Event::Refused("InvalidMessageContents".to_string()));
         let (_, response) = session.answer(&signed(&[("Action", "PurgeQueue")]));
         assert_eq!(response.status, 400);
-        let other = signed_by(query::request("/q", &[]), "wrong");
+        let other = signed_by(query::request("/q", &[]), SERVICE, "wrong");
         let (event, response) = session.answer(&other);
         assert_eq!(event, Event::Refused("SignatureDoesNotMatch".to_string()));
         assert_eq!(response.status, 403);

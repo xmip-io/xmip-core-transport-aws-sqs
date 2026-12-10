@@ -1,7 +1,7 @@
 //! Both ends of one SQS exchange on this machine (ADR-0051): a [`Session`]
 //! at an ephemeral local port takes the one message a transport sends to a
 //! queue on it, and the message id it answers is the origin. The ceiling
-//! and the refusal are the ones every send is held to: 256 KiB, and text
+//! and the refusal are the ones every send is held to: 1 MiB, and text
 //! XML permits.
 
 use std::net::TcpListener;
@@ -69,11 +69,8 @@ impl Loopback for SqsTransport {
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
         let mut near = Self::new(address, &self.region).with_access_key(&self.access_key);
         near.presenting.clone_from(&self.presenting);
-        match self.timeout {
-            Some(timeout) => near.timing_out_after(timeout),
-            None => near,
-        }
-        .send("", payload)
+        near.timeout = self.timeout;
+        near.send("", payload)
     }
 
     /// The listener is behind the queue URL's authority.

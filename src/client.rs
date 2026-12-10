@@ -6,6 +6,7 @@
 //! for a stand-in — so a request is a `POST` to its path at its authority,
 //! and the `QueueUrl` parameter says it again as the API asks.
 
+use std::fmt::{self, NumBuffer};
 use std::time::Duration;
 
 use transport::Presenting;
@@ -63,6 +64,8 @@ fn message_of(message: &str) -> Result<Message> {
     })
 }
 
+/// The queues of one region as a Location speaks to them, each request
+/// signed for the queue URL it goes to.
 #[derive(Clone)]
 pub struct Client {
     region: String,
@@ -74,6 +77,17 @@ pub struct Client {
     /// The connections kept to the service, shared with the transport
     /// that made this client.
     connections: Connections,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("region", &self.region)
+            .field("access_key", &self.access_key)
+            .field("presenting", &self.presenting)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -92,10 +106,11 @@ impl Client {
         }
     }
 
-    /// Give up on an endpoint that stops answering after `timeout`.
+    /// Give up on an endpoint that stops answering after `timeout`; wait
+    /// as long as the connection does where it is `None`.
     #[must_use]
-    pub const fn timing_out_after(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+    pub const fn timing_out_after(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -125,7 +140,7 @@ impl Client {
             ("MessageBody", body),
         ];
         let answer = self.call(queue_url, &parameters)?;
-        Ok(codec::xml::text(answer.text()?, "MessageId")?.unwrap_or_default())
+        Ok(xml::text(answer.text()?, "MessageId")?.unwrap_or_default())
     }
 
     /// Up to `most` messages, and [`MAX_MESSAGES`] at most, from the queue at
@@ -137,14 +152,14 @@ impl Client {
     /// with messages.
     pub fn receive_message(&self, queue_url: &str, wait: u8, most: usize) -> Result<Vec<Message>> {
         let count = u8::try_from(most).map_or(MAX_MESSAGES, |most| most.clamp(1, MAX_MESSAGES));
-        let count = count.to_string();
-        let wait = wait.to_string();
+        // Both numbers written on the stack, never allocated.
+        let (mut count_text, mut wait_text) = (NumBuffer::new(), NumBuffer::new());
         let parameters = [
             ("Action", "ReceiveMessage"),
             ("Version", VERSION),
             ("QueueUrl", queue_url),
-            ("MaxNumberOfMessages", count.as_str()),
-            ("WaitTimeSeconds", wait.as_str()),
+            ("MaxNumberOfMessages", count.format_into(&mut count_text)),
+            ("WaitTimeSeconds", wait.format_into(&mut wait_text)),
             // Who sent each message: the system attribute SQS records.
             ("AttributeName.1", SENDER_ID),
         ];
@@ -222,17 +237,12 @@ mod tests {
         let (kept, secret) = (Arc::new(Kept::default()), Kept::drawn());
         kept.set("partner-x.sqs", SecretKind::Password, &secret);
         let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", &secret);
-        let far_end = std::thread::spawn(move || {
-            let mut session =
-                Session::new("eu-north-1", Some(gate)).timing_out_after(Duration::from_secs(2));
-            let events: Vec<Event> = (0..5)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        });
+        let session =
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = http::fixture::serving(session, listener, 5, Session::serve_one);
         let presenting = kept.presenting_in("partner-x.sqs", aws::signing::OWN);
         let client = Client::new("eu-north-1", "AKID", Some(presenting))
-            .timing_out_after(Duration::from_secs(2));
+            .timing_out_after(Some(Duration::from_secs(2)));
         let queue = format!("http://{address}/123456789012/orders");
         let id = client.send_message(&queue, b"UNA:+.? '").expect("sent");
         assert!(!id.is_empty(), "an id came back");

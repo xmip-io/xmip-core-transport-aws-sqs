@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads bytes a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; a test indexes what it checked, and its panic is its failure"
+    )
+)]
 
 //! Streams that arrive as messages on an SQS queue. One message is one
 //! Stream, its id kept beside it.
@@ -36,7 +45,8 @@
 //! signer was `aws::sigv4`, both sides.
 //!
 //! A payload is bytes (ADR-0038, amendment 2026-09-26), and SQS carries a
-//! message as text — one to 256 KiB of the characters XML permits, UTF-8.
+//! message as text — one byte to 1 MiB of the characters XML permits,
+//! UTF-8.
 //! Only the wire is text: the transport takes bytes and hands bytes up, and
 //! turns them into text where the request is formed. What is not that text
 //! is refused there with the reason, never replaced and called delivered.
@@ -84,13 +94,20 @@ use transport::{Acknowledgement, Arrived, Configured, Directions, Transport, Ver
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
-/// The largest message SQS carries: 256 KiB.
+/// The largest message SQS carries: 1 MiB.
+///
+/// 1,048,576 bytes, standard and FIFO queues alike, since August 2025: AWS,
+/// *Amazon SQS increases maximum message payload size to 1 MiB*,
+/// <https://aws.amazon.com/about-aws/whats-new/2025/08/amazon-sqs-max-payload-size-1mib/>,
+/// and the `SendMessage` reference says the same. It was 256 KiB before,
+/// and here until 2026-12-09; SNS still carries 256 KiB.
 #[cfg(feature = "default")]
 #[must_use]
 pub const fn ceiling() -> usize {
-    256 * 1024
+    1024 * 1024
 }
 
+/// A queue, as a Location sends to it and receives from it.
 #[cfg(feature = "default")]
 pub struct SqsTransport {
     queue_url: String,
@@ -107,6 +124,21 @@ pub struct SqsTransport {
     presenting: Option<transport::Presenting>,
     /// What the far end it stands admits each request through.
     admit: Option<Arc<dyn Admit>>,
+}
+
+#[cfg(feature = "default")]
+impl std::fmt::Debug for SqsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqsTransport")
+            .field("queue_url", &self.queue_url)
+            .field("region", &self.region)
+            .field("access_key", &self.access_key)
+            .field("wait", &self.wait)
+            .field("timeout", &self.timeout)
+            .field("presenting", &self.presenting)
+            .field("admitting", &self.admit.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -154,18 +186,14 @@ impl SqsTransport {
     }
 
     /// The client this transport speaks through, each request signed by the
-    /// identity it is handed, its secret read as the request is signed.
-    ///
-    /// # Errors
-    /// None here: a request's signing fails as it is made, in words
+    /// identity it is handed, its secret read as the request is signed: a
+    /// request's signing fails as it is made, in words
     /// (`http::signed::Signer::sign`).
-    pub fn client(&self) -> Result<Client> {
-        let client = Client::new(&self.region, &self.access_key, self.presenting.clone());
-        let client = client.sharing(self.connections.clone());
-        Ok(match self.timeout {
-            Some(timeout) => client.timing_out_after(timeout),
-            None => client,
-        })
+    #[must_use]
+    pub fn client(&self) -> Client {
+        Client::new(&self.region, &self.access_key, self.presenting.clone())
+            .sharing(self.connections.clone())
+            .timing_out_after(self.timeout)
     }
 
     /// A far end in this transport's region, admitting through what it is
@@ -173,11 +201,7 @@ impl SqsTransport {
     /// to run on loopback.
     #[must_use]
     pub fn session(&self) -> Session {
-        let session = Session::new(&self.region, self.admit.clone());
-        match self.timeout {
-            Some(timeout) => session.timing_out_after(timeout),
-            None => session,
-        }
+        Session::new(&self.region, self.admit.clone()).timing_out_after(self.timeout)
     }
 
     /// The broker this transport receives from, by its host, and the
@@ -244,14 +268,18 @@ impl Transport for SqsTransport {
     /// (`ChangeMessageVisibility` to zero) so the next receive gets it,
     /// rather than waiting out the queue's visibility timeout.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let client = self.client()?;
+        let client = self.client();
         let messages = client.receive_message(&self.queue_url, self.wait, most)?;
         let broker = self.broker();
+        // One client and one queue URL, shared by every acknowledgement of
+        // the batch rather than copied for each message.
+        let client = Arc::new(client);
+        let queue_url: Arc<str> = Arc::from(self.queue_url.as_str());
         Ok(messages
             .into_iter()
             .map(|message| {
-                let client = client.clone();
-                let queue = self.queue_url.clone();
+                let client = Arc::clone(&client);
+                let queue = Arc::clone(&queue_url);
                 let handle = message.receipt_handle;
                 let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
                     Verdict::Accepted | Verdict::Refused(_) => {
@@ -281,7 +309,7 @@ impl Transport for SqsTransport {
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         ceiling::within(outgoing.len(), ceiling(), "one SQS message carries")?;
         let bytes: &[u8] = &outgoing.gather()?;
-        self.client()?
+        self.client()
             .send_message(self.resolve(target), bytes)
             .map(|_| ())
     }
@@ -306,9 +334,7 @@ impl Configured for SqsTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // The secret access key comes through the Location's secret.
         let mut transport = Self::new(address, settings.text("region"));
-        if let Some(access_key) = settings.optional_text(aws::access_key::ACCESS_KEY_ID.name) {
-            transport.access_key = access_key.to_string();
-        }
+        transport.access_key = aws::access_key::configured(settings);
         if let Some(seconds) = settings.optional_integer("wait_seconds") {
             // The declaration holds it to 0..=20; waiting caps it again.
             transport = transport.waiting(u8::try_from(seconds).unwrap_or(u8::MAX));
@@ -326,7 +352,7 @@ impl Configured for SqsTransport {
 
     /// The connections its clients share, an HTTP/2 one's frames in a span
     /// counted on `clock`, its node's (ADR-0068, amendment 2026-11-16).
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
+    fn timed_by(mut self, clock: &Arc<dyn xcore::Clock>) -> Self {
         self.connections = self.connections.timed_by(clock);
         self
     }
@@ -335,9 +361,8 @@ impl Configured for SqsTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::fixture;
     use std::assert_matches;
-    use std::net::TcpListener;
-    use std::thread::JoinHandle;
     use transport::Taken;
     use transport::loopback::Loopback;
     use transport::secured::Kept;
@@ -350,7 +375,7 @@ mod tests {
     fn node(queue_url: &str, secret: &str) -> SqsTransport {
         let kept = Arc::new(Kept::default());
         kept.set("partner-x.sqs", xcore::SecretKind::Password, secret);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKID", secret);
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKID", secret);
         SqsTransport::new(queue_url, "eu-north-1")
             .with_access_key("AKID")
             .admitting(gate)
@@ -383,19 +408,6 @@ mod tests {
         assert!(refused.message.contains("\"wait_seconds\""), "{refused}");
     }
 
-    fn serve(
-        mut session: Session,
-        listener: TcpListener,
-        requests: usize,
-    ) -> JoinHandle<(Session, Vec<Event>)> {
-        std::thread::spawn(move || {
-            let events = (0..requests)
-                .map(|_| session.serve_one(&listener).expect("served"))
-                .collect();
-            (session, events)
-        })
-    }
-
     #[test]
     fn an_accepted_or_refused_message_is_deleted_and_a_failed_one_is_received_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
@@ -403,7 +415,7 @@ mod tests {
         let near = node(&queue, "secret");
         // Three sends, a receive, a delete, a release and a delete, a
         // receive, a delete.
-        let far_end = serve(near.session(), listener, 9);
+        let far_end = fixture::serving(near.session(), listener, 9, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own queue");
         near.send(&queue, "r\u{e4}k\r\n".as_bytes())
             .expect("a queue URL");
@@ -455,7 +467,7 @@ mod tests {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let queue = format!("http://{address}/123456789012/orders");
         let near = node(&queue, "secret");
-        let far_end = serve(near.session(), listener, 2);
+        let far_end = fixture::serving(near.session(), listener, 2, Session::serve_one);
         near.send("", b"UNA").expect("sent");
         let arrived = near.receive().expect("received");
         let observed = arrived[0].observed();
@@ -513,23 +525,18 @@ mod tests {
         );
         assert!(arrived.origin_uri.contains("/123456789012/orders#"));
         assert_eq!(loopback.ceiling(), Some(ceiling()));
-        assert!(loopback.refuses(b"text").is_none());
-        assert!(loopback.refuses(&[0xff]).is_some());
+        assert_eq!(loopback.refuses(b"text"), None);
+        assert_matches!(loopback.refuses(&[0xff]), Some(_));
     }
 
     #[test]
     fn the_loopback_returns_the_edges_whole_and_refuses_what_is_not_text() {
         let loopback = SqsTransport::loopback();
-        let edges: [(&str, Vec<u8>); 8] = [
-            ("empty", Vec::new()),
-            ("one byte", vec![0x2a]),
-            ("every byte", (0..=255).collect()),
-            ("nul run", vec![0; 512]),
-            ("high bytes", vec![0xff; 512]),
-            ("crlf storm", b"\r\n".repeat(400)),
-            ("brim", vec![b'x'; ceiling()]),
-            ("over", vec![b'x'; ceiling() + 1]),
-        ];
+        // The capability's edge payloads (`transport::payload`), one at the
+        // brim and one over it.
+        let mut edges = transport::payload::edge_payloads();
+        edges.push(("brim", vec![b'x'; ceiling()]));
+        edges.push(("over", vec![b'x'; ceiling() + 1]));
         for (name, payload) in edges {
             let refused = loopback.refuses(&payload).is_some() || payload.len() > ceiling();
             match loopback.round(&payload) {
@@ -545,10 +552,26 @@ mod tests {
         }
     }
 
+    /// SQS has carried 1 MiB since August 2025 (AWS, *Amazon SQS increases
+    /// maximum message payload size to 1 MiB*): a message of 1,048,576
+    /// bytes, four times the 256 KiB held here before, is sent and arrives
+    /// whole, and one byte more is refused.
+    #[test]
+    fn a_message_of_one_mib_is_carried_and_one_byte_more_is_refused() {
+        assert_eq!(ceiling(), 1_048_576);
+        let loopback = SqsTransport::loopback();
+        let at = vec![b'x'; 1_048_576];
+        assert_eq!(loopback.round(&at).expect("at the limit").bytes, at);
+        let over = vec![b'x'; 1_048_577];
+        let refused = loopback.round(&over).expect_err("one byte over");
+        assert!(refused.message.contains("1048576"), "{refused}");
+    }
+
     #[test]
     fn a_wrong_secret_is_refused_with_sqss_own_status_and_code() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
-        let far_end = serve(node("http://x/q", "secret").session(), listener, 1);
+        let session = node("http://x/q", "secret").session();
+        let far_end = fixture::serving(session, listener, 1, Session::serve_one);
         let failure = node(&format!("http://{address}/123456789012/orders"), "wrong")
             .send("", b"x")
             .expect_err("refused");
@@ -586,7 +609,7 @@ mod tests {
         let over = vec![b'x'; ceiling() + 1];
         let failure = near.send("", &over).expect_err("over the ceiling");
         assert!(!failure.retryable);
-        assert!(failure.message.contains("262144"), "{failure}");
+        assert!(failure.message.contains("1048576"), "{failure}");
         let failure = near.send("", b"").expect_err("empty");
         assert!(!failure.retryable);
         assert!(failure.message.contains("at least one"), "{failure}");
@@ -599,8 +622,8 @@ mod tests {
                 && failure.message.contains("UTF-8"),
             "{failure}"
         );
-        assert!(aws::query::refusal(&[0xff]).is_some());
-        assert!(aws::query::refusal(b"text").is_none());
+        assert_matches!(aws::query::refusal(&[0xff]), Some(_));
+        assert_eq!(aws::query::refusal(b"text"), None);
     }
 
     /// A Location signs as its `access_key_id` with the secret access key
@@ -629,9 +652,10 @@ mod tests {
         );
 
         kept.set("partner-x.sqs", xcore::SecretKind::Password, &drawn);
-        let gate = http::fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
-        let far = Session::new("eu-north-1", Some(gate));
-        let far_end = serve(far.timing_out_after(Duration::from_secs(2)), listener, 1);
+        let gate = fixture::admitting(aws::signing::OWN[0], "AKIDPROBE", &drawn);
+        let far =
+            Session::new("eu-north-1", Some(gate)).timing_out_after(Some(Duration::from_secs(2)));
+        let far_end = fixture::serving(far, listener, 1, Session::serve_one);
         near.send("", b"UNA").expect("signed with the secret");
         let (_, events) = far_end.join().expect("thread");
         assert_matches!(&events[0], Event::Sent(taken) if taken.bytes == b"UNA");
