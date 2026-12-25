@@ -258,15 +258,8 @@ impl Transport for SqsTransport {
 
     /// Every message one receive hands back, whole, each left in flight:
     /// the receive deletes nothing. Its acknowledgement deletes the message
-    /// by its receipt handle on [`Verdict::Accepted`], and on
-    /// [`Verdict::Refused`] too: SQS has no call that rejects or
-    /// dead-letters one message — a queue's redrive policy dead-letters only
-    /// after it was received again and again — so a refused message is
-    /// deleted, not received again, and the runtime has audited the
-    /// refusal and keeps the Stream. On [`Verdict::Failed`] it makes the
-    /// message visible again at once
-    /// (`ChangeMessageVisibility` to zero) so the next receive gets it,
-    /// rather than waiting out the queue's visibility timeout.
+    /// by its receipt handle only on acceptance. A failed or refused
+    /// receive releases the original for redelivery and broker redrive.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = self.client();
         let messages = client.receive_message(&self.queue_url, self.wait, most)?;
@@ -282,10 +275,10 @@ impl Transport for SqsTransport {
                 let queue = Arc::clone(&queue_url);
                 let handle = message.receipt_handle;
                 let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
-                    Verdict::Accepted | Verdict::Refused(_) => {
-                        client.delete_message(&queue, &handle)
+                    Verdict::Accepted => client.delete_message(&queue, &handle),
+                    Verdict::Failed | Verdict::Refused(_) => {
+                        client.release_message(&queue, &handle)
                     }
-                    Verdict::Failed => client.release_message(&queue, &handle),
                 });
                 let sender = message.sender_id.map(|id| (SQS_SENDER_ID.to_string(), id));
                 Arrived::whole(
@@ -410,13 +403,11 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_or_refused_message_is_deleted_and_a_failed_one_is_received_again() {
+    fn only_an_accepted_message_is_deleted_and_a_failed_one_is_received_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let queue = format!("http://{address}/123456789012/orders");
         let near = node(&queue, "secret");
-        // Three sends, a receive, a delete, a release and a delete, a
-        // receive, a delete.
-        let far_end = fixture::serving(near.session(), listener, 9, Session::serve_one);
+        let far_end = fixture::serving(near.session(), listener, 10, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own queue");
         near.send(&queue, "r\u{e4}k\r\n".as_bytes())
             .expect("a queue URL");
@@ -435,11 +426,13 @@ mod tests {
         second.failed().expect("released");
         third
             .refused(transport::Refusal::Unacceptable)
-            .expect("deleted");
-        let again = near.receive().expect("received again");
-        assert_eq!(again.len(), 1, "the failed one, and only it");
-        assert_eq!(again[0].source_record(), Some(source));
-        let again = again.into_iter().next().expect("one").taken().expect("ok");
+            .expect("released");
+        let mut retried = near.receive().expect("received again").into_iter();
+        assert_eq!(retried.as_slice()[0].source_record(), Some(source));
+        let again = retried.next().expect("failed").taken().expect("ok");
+        let refused = retried.next().expect("refused").taken().expect("ok");
+        assert_eq!(refused.origin_uri, third_origin);
+        assert!(retried.next().is_none());
         assert_eq!(
             (again.origin_uri, again.bytes),
             (failed_origin.clone(), "r\u{e4}k\r\n".as_bytes().to_vec())
@@ -460,9 +453,10 @@ mod tests {
         );
         assert_eq!(events[4], Event::Deleted(first.origin_uri));
         assert_eq!(events[5], Event::Released(failed_origin.clone()));
-        assert_eq!(events[6], Event::Deleted(third_origin));
-        assert_matches!(events[7], Event::Received { count: 1, .. });
+        assert_eq!(events[6], Event::Released(third_origin.clone()));
+        assert_matches!(events[7], Event::Received { count: 2, .. });
         assert_eq!(events[8], Event::Deleted(failed_origin));
+        assert_eq!(events[9], Event::Deleted(third_origin));
     }
 
     #[test]

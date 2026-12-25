@@ -17,7 +17,7 @@ A receive takes up to ten messages, waiting up to `wait_seconds` on an empty que
 A receive deletes nothing: every message it hands on stays in flight, whole, with its receipt handle kept beside it, until the runtime gives its verdict after the whole receive cycle (runtime-model section 5).
 
 - **Accepted** deletes the message (`DeleteMessage`).
-- **Refused** deletes it too. SQS has no call that rejects or dead-letters one message (a queue's redrive policy dead-letters a message only after it was received `maxReceiveCount` times), so a refused message is deleted and not received again; the runtime has audited the refusal, and from Message creation on the Stream is kept in Xmip (ADR-0013).
+- **Refused** makes the message visible again. Configure a queue redrive policy to limit repeated delivery.
 - **Failed** makes it visible again at once (`ChangeMessageVisibility` to zero seconds), so the next receive gets it rather than waiting out the queue's visibility timeout.
 
 A crash before the verdict leaves the message to that timeout: at least once, never a loss. The release is one more request on a kept connection, made only for a failed cycle.
