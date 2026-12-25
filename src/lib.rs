@@ -294,6 +294,7 @@ impl Transport for SqsTransport {
                     acknowledgement,
                 )
                 .detected()
+                .with_record(&["sqs", &self.queue_url, &message.id])
                 .observing_all(sender)
                 .observing_all(broker.clone())
             })
@@ -430,12 +431,14 @@ mod tests {
         assert_eq!(first.bytes, b"UNA:+.? '");
         assert!(first.origin_uri.starts_with(&format!("{queue}#")));
         let failed_origin = second.origin_uri.clone();
+        let source = second.source_record().expect("stable source");
         second.failed().expect("released");
         third
             .refused(transport::Refusal::Unacceptable)
             .expect("deleted");
         let again = near.receive().expect("received again");
         assert_eq!(again.len(), 1, "the failed one, and only it");
+        assert_eq!(again[0].source_record(), Some(source));
         let again = again.into_iter().next().expect("one").taken().expect("ok");
         assert_eq!(
             (again.origin_uri, again.bytes),
