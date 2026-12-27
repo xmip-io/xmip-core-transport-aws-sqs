@@ -17,9 +17,11 @@
 //! with long polling, delete one by its receipt handle — and a fourth, make
 //! one visible again. A Receive Location receives and hands each body on as
 //! a Stream, leaving it in flight; it deletes it once the runtime accepts
-//! it after the whole receive cycle, deletes it too where the cycle
-//! refused it — SQS has no rejection of one message — and makes it
-//! visible again at once where the cycle failed. A Send Location sends a Stream as one
+//! it after the whole receive cycle, makes it visible again at once where
+//! the cycle failed, and only after a wait where the cycle refused it — SQS
+//! has no rejection of one message, so the queue's redrive policy sets it
+//! aside where it has one, and where it has none each receive waits twice
+//! the one before ([`refused_for`]). A Send Location sends a Stream as one
 //! message. Both are Signature Version 4 over plain HTTP/1.1 on a socket —
 //! `https://` with the `tls` feature, which is the http technology's TLS
 //! (ADR-0033).
@@ -93,6 +95,22 @@ use transport::error::Result;
 use transport::{Acknowledgement, Arrived, Configured, Directions, Transport, Verdict};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
+
+/// How long a message refused is kept from the next receive, `received` how
+/// often it was received by then: 30 seconds, twice that each time after,
+/// and an hour at most. Until 2026-12-27 it was visible again at once, so a
+/// queue without a redrive policy handed it back, refused and audited, with
+/// no pause until its retention ended (open problem 702). In a FIFO queue
+/// the messages of its group behind it wait as long, as they do behind any
+/// message in flight.
+#[cfg(feature = "default")]
+#[must_use]
+pub fn refused_for(received: u32) -> Duration {
+    let doubled = 1_u64
+        .checked_shl(received.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    Duration::from_secs(30_u64.saturating_mul(doubled).min(3_600))
+}
 
 /// The largest message SQS carries: 1 MiB.
 ///
@@ -258,8 +276,9 @@ impl Transport for SqsTransport {
 
     /// Every message one receive hands back, whole, each left in flight:
     /// the receive deletes nothing. Its acknowledgement deletes the message
-    /// by its receipt handle only on acceptance. A failed or refused
-    /// receive releases the original for redelivery and broker redrive.
+    /// by its receipt handle only on acceptance. A failed receive releases
+    /// the original for redelivery at once, a refused one after a wait
+    /// ([`refused_for`]), and either counts toward the broker's redrive.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let client = self.client();
         let messages = client.receive_message(&self.queue_url, self.wait, most)?;
@@ -273,11 +292,12 @@ impl Transport for SqsTransport {
             .map(|message| {
                 let client = Arc::clone(&client);
                 let queue = Arc::clone(&queue_url);
-                let handle = message.receipt_handle;
+                let (handle, received) = (message.receipt_handle, message.received);
                 let acknowledgement = Acknowledgement::deferred(move |verdict| match verdict {
                     Verdict::Accepted => client.delete_message(&queue, &handle),
-                    Verdict::Failed | Verdict::Refused(_) => {
-                        client.release_message(&queue, &handle)
+                    Verdict::Failed => client.release_message(&queue, &handle, Duration::ZERO),
+                    Verdict::Refused(_) => {
+                        client.release_message(&queue, &handle, refused_for(received))
                     }
                 });
                 let sender = message.sender_id.map(|id| (SQS_SENDER_ID.to_string(), id));
@@ -403,11 +423,34 @@ mod tests {
     }
 
     #[test]
+    fn a_message_refused_again_and_again_waits_twice_as_long_each_time_to_an_hour() {
+        let waits = [0, 1, 2, 3, 7, 8, 9, 64, 65, u32::MAX].map(|n| refused_for(n).as_secs());
+        assert_eq!(
+            waits,
+            [30, 30, 60, 120, 1_920, 3_600, 3_600, 3_600, 3_600, 3_600]
+        );
+        let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+        let queue = format!("http://{address}/123456789012/orders");
+        let near = node(&queue, "secret");
+        let far_end = fixture::serving(near.session(), listener, 5, Session::serve_one);
+        near.send("", b"UNA").expect("sent");
+        let failed = near.receive().expect("received").remove(0);
+        failed.failed().expect("released");
+        let refused = near.receive().expect("received again").remove(0);
+        let origin = refused.origin_uri.clone();
+        refused
+            .refused(transport::Refusal::Unacceptable)
+            .expect("deferred");
+        let (_, events) = far_end.join().expect("thread");
+        assert_eq!(events[4], Event::Deferred(origin, 60), "its second receive");
+    }
+
+    #[test]
     fn only_an_accepted_message_is_deleted_and_a_failed_one_is_received_again() {
         let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
         let queue = format!("http://{address}/123456789012/orders");
         let near = node(&queue, "secret");
-        let far_end = fixture::serving(near.session(), listener, 10, Session::serve_one);
+        let far_end = fixture::serving(near.session(), listener, 9, Session::serve_one);
         near.send("", b"UNA:+.? '").expect("its own queue");
         near.send(&queue, "r\u{e4}k\r\n".as_bytes())
             .expect("a queue URL");
@@ -426,19 +469,22 @@ mod tests {
         second.failed().expect("released");
         third
             .refused(transport::Refusal::Unacceptable)
-            .expect("released");
+            .expect("deferred");
         let mut retried = near.receive().expect("received again").into_iter();
         assert_eq!(retried.as_slice()[0].source_record(), Some(source));
         let again = retried.next().expect("failed").taken().expect("ok");
-        let refused = retried.next().expect("refused").taken().expect("ok");
-        assert_eq!(refused.origin_uri, third_origin);
-        assert!(retried.next().is_none());
+        assert!(retried.next().is_none(), "the refused one waits");
         assert_eq!(
             (again.origin_uri, again.bytes),
             (failed_origin.clone(), "r\u{e4}k\r\n".as_bytes().to_vec())
         );
         let (session, events) = far_end.join().expect("thread");
-        assert!(session.messages().is_empty(), "all deleted once answered");
+        let left: Vec<String> = session.messages().into_keys().collect();
+        assert_eq!(
+            left,
+            std::slice::from_ref(&third_origin),
+            "the refused one, never deleted"
+        );
         assert_eq!(
             events[0],
             Event::Sent(Taken::new(first.origin_uri.clone(), b"UNA:+.? '".to_vec()))
@@ -453,10 +499,9 @@ mod tests {
         );
         assert_eq!(events[4], Event::Deleted(first.origin_uri));
         assert_eq!(events[5], Event::Released(failed_origin.clone()));
-        assert_eq!(events[6], Event::Released(third_origin.clone()));
-        assert_matches!(events[7], Event::Received { count: 2, .. });
+        assert_eq!(events[6], Event::Deferred(third_origin, 30));
+        assert_matches!(events[7], Event::Received { count: 1, .. });
         assert_eq!(events[8], Event::Deleted(failed_origin));
-        assert_eq!(events[9], Event::Deleted(third_origin));
     }
 
     #[test]

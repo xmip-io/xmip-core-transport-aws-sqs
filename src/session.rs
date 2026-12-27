@@ -11,7 +11,8 @@
 //! `ReceiveMessage` that finds nothing answers at once and records the wait
 //! it was asked for rather than holding the connection; a received message
 //! stays in flight until it is deleted, as SQS keeps it, or until a
-//! `ChangeMessageVisibility` to zero makes it visible again. There is no
+//! `ChangeMessageVisibility` to zero makes it visible again; to a later
+//! time, it stays in flight and the time is told. There is no
 //! `MD5OfBody`: a Location does not read it, and the estate carries no MD5.
 
 use std::collections::BTreeMap;
@@ -52,6 +53,9 @@ pub enum Event {
     Deleted(String),
     /// The client made this message visible again at once.
     Released(String),
+    /// The client asked that this message be visible again only after so
+    /// many seconds.
+    Deferred(String, u32),
     /// The client was answered with this error code.
     Refused(String),
 }
@@ -64,6 +68,8 @@ pub struct Session {
     /// Each message as SQS holds it: text, which is what it answers a
     /// receive with.
     queues: Queues<String>,
+    /// How often each message, by its origin, was received.
+    received: BTreeMap<String, u32>,
     timeout: Option<Duration>,
 }
 
@@ -73,6 +79,7 @@ impl fmt::Debug for Session {
             .field("region", &self.region)
             .field("admitting", &self.admit.is_some())
             .field("messages", &self.queues.all().count())
+            .field("received", &self.received.len())
             .field("timeout", &self.timeout)
             .finish()
     }
@@ -87,6 +94,7 @@ impl Session {
             region: region.to_string(),
             admit,
             queues: Queues::default(),
+            received: BTreeMap::new(),
             timeout: None,
         }
     }
@@ -170,8 +178,9 @@ impl Session {
         let most = parameter(parameters, "MaxNumberOfMessages")
             .and_then(|n| n.parse().ok())
             .unwrap_or(1);
-        // The sender SQS records, said where the receive asks for it: this
-        // in-process queue knows one sender, the loopback's.
+        // The sender SQS records and how often it handed the message out,
+        // said where the receive asks for them: this in-process queue knows
+        // one sender, the loopback's.
         let asked = parameter(parameters, "AttributeName.1") == Some("SenderId");
         let taken = self.queues.receive(queue, most);
         let count = taken.len();
@@ -185,9 +194,13 @@ impl Session {
             messages.push_str(&escape(body));
             messages.push_str("</Body>");
             if asked {
+                let times = self.received.entry(origin(queue, id)).or_default();
+                *times = times.saturating_add(1);
                 messages.extend([
                     "<Attribute><Name>SenderId</Name><Value>",
                     LOOPBACK_SENDER,
+                    "</Value></Attribute><Attribute><Name>ApproximateReceiveCount</Name><Value>",
+                    &times.to_string(),
                     "</Value></Attribute>",
                 ]);
             }
@@ -219,21 +232,32 @@ impl Session {
         (Event::Deleted(origin(queue, id)), answer(xml))
     }
 
-    /// `ChangeMessageVisibility`: only to zero, which is what a Location
-    /// asks for when a receive cycle failed the message.
+    /// `ChangeMessageVisibility`: to zero, which is what a Location asks for
+    /// when a receive cycle failed the message, it is visible again; to a
+    /// later time, at most the 12 hours SQS allows, which is what it asks
+    /// for when the cycle refused it, it stays in flight here.
     fn release(&mut self, queue: &str, parameters: &[(String, String)]) -> (Event, Response) {
-        if parameter(parameters, "VisibilityTimeout") != Some("0") {
-            return refused(400, "InvalidParameterValue", "a visibility other than zero");
-        }
+        let after = parameter(parameters, "VisibilityTimeout")
+            .and_then(|seconds| seconds.parse::<u32>().ok())
+            .filter(|seconds| *seconds <= 43_200);
+        let Some(after) = after else {
+            return refused(400, "InvalidParameterValue", "no visibility SQS allows");
+        };
         let Some(id) = handled(parameters) else {
             return invalid_handle();
         };
-        if !self.queues.release(queue, id) {
-            return invalid_handle();
-        }
+        let at = origin(queue, id);
+        let event = if after == 0 {
+            if !self.queues.release(queue, id) {
+                return invalid_handle();
+            }
+            Event::Released(at)
+        } else {
+            Event::Deferred(at, after)
+        };
         let xml = "<ChangeMessageVisibilityResponse><ResponseMetadata><RequestId>xmip\
                    </RequestId></ResponseMetadata></ChangeMessageVisibilityResponse>";
-        (Event::Released(origin(queue, id)), answer(xml))
+        (event, answer(xml))
     }
 }
 

@@ -40,27 +40,36 @@ pub struct Message {
     /// The `SenderId` system attribute: the account or principal that sent
     /// it, where the service recorded one.
     pub sender_id: Option<String>,
+    /// The `ApproximateReceiveCount` system attribute: how many times it was
+    /// received and not deleted, this one among them; one where the service
+    /// did not say.
+    pub received: u32,
 }
 
 /// The system attribute that names who sent a message.
 const SENDER_ID: &str = "SenderId";
 
+/// The system attribute that counts how often a message was received.
+const RECEIVED: &str = "ApproximateReceiveCount";
+
 /// One `<Message>`'s content, as a [`Message`].
 fn message_of(message: &str) -> Result<Message> {
-    let sender_id = xml::elements(message, "Attribute")
-        .map(|attribute| {
-            let content = attribute.content();
-            Ok((xml::text(content, "Name")?, xml::text(content, "Value")?))
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .find_map(|(name, value)| (name.as_deref() == Some(SENDER_ID)).then_some(value))
-        .flatten();
+    let (mut sender_id, mut received) = (None, None);
+    for attribute in xml::elements(message, "Attribute") {
+        let content = attribute.content();
+        let value = xml::text(content, "Value")?;
+        match xml::text(content, "Name")?.as_deref() {
+            Some(SENDER_ID) => sender_id = value,
+            Some(RECEIVED) => received = value.and_then(|count| count.parse().ok()),
+            _ => {}
+        }
+    }
     Ok(Message {
         id: xml::text(message, "MessageId")?.unwrap_or_default(),
         receipt_handle: xml::text(message, "ReceiptHandle")?.unwrap_or_default(),
         body: xml::text(message, "Body")?.unwrap_or_default().into_bytes(),
         sender_id,
+        received: received.unwrap_or(1),
     })
 }
 
@@ -160,8 +169,10 @@ impl Client {
             ("QueueUrl", queue_url),
             ("MaxNumberOfMessages", count.format_into(&mut count_text)),
             ("WaitTimeSeconds", wait.format_into(&mut wait_text)),
-            // Who sent each message: the system attribute SQS records.
+            // Who sent each message, and how often it was received: system
+            // attributes SQS records.
             ("AttributeName.1", SENDER_ID),
+            ("AttributeName.2", RECEIVED),
         ];
         let answer = self.call(queue_url, &parameters)?;
         xml::elements(answer.text()?, "Message")
@@ -183,19 +194,28 @@ impl Client {
         self.call(queue_url, &parameters).map(|_| ())
     }
 
-    /// Make the message `receipt_handle` was received with visible again at
-    /// once — `ChangeMessageVisibility` to zero seconds — so the next
-    /// receive gets it, rather than after the queue's visibility timeout.
+    /// Make the message `receipt_handle` was received with visible again
+    /// `after` so long — `ChangeMessageVisibility`, in whole seconds — rather
+    /// than after the queue's visibility timeout: at once where it is zero.
     ///
     /// # Errors
     /// Where the endpoint refused or could not be reached.
-    pub fn release_message(&self, queue_url: &str, receipt_handle: &str) -> Result<()> {
+    pub fn release_message(
+        &self,
+        queue_url: &str,
+        receipt_handle: &str,
+        after: Duration,
+    ) -> Result<()> {
+        let mut seconds = NumBuffer::new();
         let parameters = [
             ("Action", "ChangeMessageVisibility"),
             ("Version", VERSION),
             ("QueueUrl", queue_url),
             ("ReceiptHandle", receipt_handle),
-            ("VisibilityTimeout", "0"),
+            (
+                "VisibilityTimeout",
+                after.as_secs().format_into(&mut seconds),
+            ),
         ];
         self.call(queue_url, &parameters).map(|_| ())
     }
