@@ -56,7 +56,7 @@ const RECEIVED: &str = "ApproximateReceiveCount";
 fn message_of(message: &str) -> Result<Message> {
     let (mut sender_id, mut received) = (None, None);
     for attribute in xml::elements(message, "Attribute") {
-        let content = attribute.content();
+        let content = attribute?.content();
         let value = xml::text(content, "Value")?;
         match xml::text(content, "Name")?.as_deref() {
             Some(SENDER_ID) => sender_id = value,
@@ -176,7 +176,7 @@ impl Client {
         ];
         let answer = self.call(queue_url, &parameters)?;
         xml::elements(answer.text()?, "Message")
-            .map(|message| message_of(message.content()))
+            .map(|message| message_of(message?.content()))
             .collect()
     }
 
