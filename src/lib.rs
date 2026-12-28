@@ -320,6 +320,10 @@ impl Transport for SqsTransport {
         )
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a ReceiveMessage answers each message whole inside its JSON")
+    }
+
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         ceiling::within(outgoing.len(), ceiling(), "one SQS message carries")?;
         let bytes: &[u8] = &outgoing.gather()?;
