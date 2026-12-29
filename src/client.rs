@@ -222,8 +222,8 @@ impl Client {
 
     fn call(&self, queue_url: &str, parameters: &[(&str, &str)]) -> Result<Response> {
         let endpoint = Endpoint::parse(queue_url)?;
-        let request =
-            query::request(endpoint.path(), parameters).header("Host", &endpoint.authority());
+        let request = query::request(endpoint.path(), parameters)
+            .header(codec::header::HOST, &endpoint.authority());
         let presenting = self.presenting.clone();
         let signer = http::signed::Signer::new(presenting, &self.access_key, &endpoint, "aws-sqs");
         let request = Signer::new(SERVICE, &self.region, signer).sign(request)?;
