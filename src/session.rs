@@ -161,7 +161,7 @@ impl Session {
         let id = self
             .queues
             .push(queue, body.to_string(), |sent| format!("{sent:08x}-xmip"));
-        let response = answer(format_args!(
+        let response = query::answer(format_args!(
             "<SendMessageResponse><SendMessageResult><MessageId>{id}</MessageId>\
              </SendMessageResult></SendMessageResponse>"
         ));
@@ -206,7 +206,7 @@ impl Session {
             }
             messages.push_str("</Message>");
         }
-        let response = answer(format_args!(
+        let response = query::answer(format_args!(
             "<ReceiveMessageResponse><ReceiveMessageResult>{messages}\
              </ReceiveMessageResult></ReceiveMessageResponse>"
         ));
@@ -229,7 +229,7 @@ impl Session {
         }
         let xml = "<DeleteMessageResponse><ResponseMetadata><RequestId>xmip\
                    </RequestId></ResponseMetadata></DeleteMessageResponse>";
-        (Event::Deleted(origin(queue, id)), answer(xml))
+        (Event::Deleted(origin(queue, id)), query::answer(xml))
     }
 
     /// `ChangeMessageVisibility`: to zero, which is what a Location asks for
@@ -257,7 +257,7 @@ impl Session {
         };
         let xml = "<ChangeMessageVisibilityResponse><ResponseMetadata><RequestId>xmip\
                    </RequestId></ResponseMetadata></ChangeMessageVisibilityResponse>";
-        (event, answer(xml))
+        (event, query::answer(xml))
     }
 }
 
@@ -279,14 +279,6 @@ fn invalid_handle() -> (Event, Response) {
 #[must_use]
 pub fn origin(queue: &str, id: &str) -> String {
     format!("{queue}#{id}")
-}
-
-/// `xml` behind its declaration, written once into the answer's body.
-fn answer(xml: impl fmt::Display) -> Response {
-    Response {
-        body: format!("<?xml version=\"1.0\"?>{xml}").into_bytes(),
-        ..Response::new(200).header(codec::header::CONTENT_TYPE, codec::mime::TEXT_XML)
-    }
 }
 
 fn refused(status: u16, code: &str, message: &str) -> (Event, Response) {
