@@ -25,7 +25,7 @@ A crash before the verdict leaves the message to that timeout: at least once, ne
 ## Security
 
 - **The wire.** A queue URL of `https://` is reached over Xmip's TLS (Transport Layer Security), [xmip-core-library-tls](https://github.com/xmip-io/xmip-core-library-tls), for receives, deletes and sends, by the http technology's `tls` feature. An `http://` queue, a stand-in's, is in the clear.
-- **What it presents.** Receives, deletes, releases and sends are each signed by Signature Version 4 in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `sqs` scope (`client::SERVICE`) and the Location's `region`, for the queue URL the request goes to; [xmip-core-authenticate-aws-sigv4](https://github.com/xmip-io/xmip-core-authenticate-aws-sigv4) makes the signature. Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say.
+- **What it presents.** Receives, deletes, releases and sends are each signed by Signature Version 4 in `Authorization` (`Configured::FRAMES`, `aws::signing::FRAMES`), under the `sqs` scope (`client::SERVICE`) and the Location's `region`, for the queue URL the request goes to; [xmip-core-identity-aws-sigv4](https://github.com/xmip-io/xmip-core-identity-aws-sigv4) makes the signature. Whose secret signs, and when, is [the AWS crate's](https://github.com/xmip-io/xmip-core-transport-aws#signing) to say.
 - **The far end** (`Session`, `SqsTransport::admitting`) answers a request its admission refuses `403 SignatureDoesNotMatch`, and with no admission handed it takes every request, as an open queue does.
 - **Not spoken yet.** Nothing the service's protocol defines (open problem 278).
 

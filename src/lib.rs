@@ -37,7 +37,7 @@
 //! API — the form, the answer, the error, the text rule — from the AWS
 //! crate, the flat XML scan from the capability (ADR-0044). Each request is
 //! signed by the presenter of the identity the Location is handed —
-//! xmip-core-authenticate-aws-sigv4's, handed in by the build — and a far
+//! xmip-core-identity-aws-sigv4's, handed in by the build — and a far
 //! end admits through the admission it is handed (`http::signed`; ADR-0068,
 //! amendment 2026-12-04): nothing here computes a signature. The signer
 //! and the Query API lived here until 2026-09-14, the signer importing the
